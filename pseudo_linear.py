@@ -1,7 +1,8 @@
 import argparse
 import torch
 from transformers import Gemma3ForCausalLM
-from transformers.models.gemma3.modeling_gemma3 import Gemma3DecoderLayer
+from transformers.models.gemma3.modeling_gemma3 import Gemma3DecoderLayer, eager_attention_forward
+from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 import transformers
 from nnsight import LanguageModel
 
@@ -16,14 +17,22 @@ class PseudoLinearGemma3:
     position_embeddings_local_cos: torch.Tensor   # (n_tokens, d_head)
     position_embeddings_local_sin: torch.Tensor   # (n_tokens, d_head)
 
+    input_layernorm_weight: torch.Tensor  # (n_layers, d_model)
+
+    full_attn_mask: torch.Tensor  # (n_tokens, n_tokens) -inf or 0
+    sliding_attn_mask: torch.Tensor  # (n_tokens, n_tokens) -inf or 0
+
     wq: torch.Tensor        # (n_layers, n_heads, d_model, d_head)
     wk: torch.Tensor        # (n_layers, n_kv, d_model, d_head)
+    qnorm_weight: torch.Tensor  # (n_layers, d_head)
+    knorm_weight: torch.Tensor  # (n_layers, d_head)
 
     resid: torch.Tensor        # (n_layers, n_tokens, d_model)
-    input_layernorm_weight: torch.Tensor  # (n_layers, d_model)
     input_layernorm_rsqrt: torch.Tensor   # (n_layers, d_model)
     q_states: torch.Tensor  # (n_layers, n_heads, n_tokens, d_head)
     k_states: torch.Tensor  # (n_layers, n_kv, n_tokens, d_head)
+    qnorm_rsqrt: torch.Tensor  # (n_layers, n_heads, n_tokens, d_head)
+    knorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_tokens, d_head)
 
     temp: torch.Tensor  # for debugging only
 
@@ -36,11 +45,22 @@ class PseudoLinearGemma3:
 
         self.resid = torch.zeros((self.n_layers, self.n_tokens, self.d_model))
         self.input_layernorm_weight = torch.zeros((self.n_layers, self.d_model))
-        self.input_layernorm_rsqrt = torch.zeros((self.n_layers, self.n_tokens, self.d_model))
+        self.input_layernorm_rsqrt = torch.zeros((self.n_layers, self.n_tokens))
         self.wq = torch.zeros((self.n_layers, self.n_heads, self.d_model, self.d_head))
         self.wk = torch.zeros((self.n_layers, self.n_kv, self.d_model, self.d_head))
         self.q_states = torch.zeros((self.n_layers, self.n_heads, self.n_tokens, self.d_head))
         self.k_states = torch.zeros((self.n_layers, self.n_kv, self.n_tokens, self.d_head))
+        self.qnorm_weight = torch.ones((self.n_layers, self.d_head))
+        self.knorm_weight = torch.ones((self.n_layers, self.d_head))
+        self.qnorm_rsqrt = torch.ones((self.n_layers, self.n_heads, self.n_tokens))
+        self.knorm_rsqrt = torch.ones((self.n_layers, self.n_kv, self.n_tokens))
+
+        full_attn_mask = torch.triu(torch.full((self.n_tokens, self.n_tokens), -torch.inf, dtype=torch.bfloat16, device=tokens.device), diagonal=1)
+        sliding_attn_mask = torch.full((self.n_tokens, self.n_tokens), -torch.inf, dtype=torch.bfloat16, device=tokens.device)
+        for i in range(self.n_tokens):
+            sliding_attn_mask[i, max(0, i+1 - self.sliding_window):i + 1] = 0
+        self.full_attn_mask = full_attn_mask.float().cpu()
+        self.sliding_attn_mask = sliding_attn_mask.float().cpu()
 
         resid = self.embedding[tokens] * self.embed_scale
         self.resid[0] = resid
@@ -58,17 +78,17 @@ class PseudoLinearGemma3:
 
         for layer_idx, layer in enumerate(gemma.model.layers):
             assert isinstance(layer, Gemma3DecoderLayer)
+            # input_layernorm
             self.input_layernorm_weight[layer_idx] = layer.input_layernorm.weight
-
             resid = resid.float()
             rsqrt = torch.rsqrt(resid.pow(2).mean(-1, keepdim=True) + self.rms_norm_eps)
-            self.input_layernorm_rsqrt[layer_idx] = rsqrt
-
+            self.input_layernorm_rsqrt[layer_idx] = rsqrt.squeeze(-1)
             resid = (resid * rsqrt) * (1.0 + layer.input_layernorm.weight.float())
             resid = resid.to(torch.bfloat16)
 
             is_sliding = self.full_attention[layer_idx] == 0
 
+            # q_proj and k_proj
             wq = layer.self_attn.q_proj.weight.reshape(self.n_heads, self.d_head, self.d_model).permute(0, 2, 1)
             wk = layer.self_attn.k_proj.weight.reshape(self.n_kv, self.d_head, self.d_model).permute(0, 2, 1)
             self.wq[layer_idx] = wq.float().cpu()
@@ -80,7 +100,42 @@ class PseudoLinearGemma3:
             self.q_states[layer_idx] = q_states
             self.k_states[layer_idx] = k_states
 
-            self.temp = k_states
+            # q_norm and k_norm
+            self.qnorm_weight[layer_idx] = layer.self_attn.q_norm.weight
+            self.knorm_weight[layer_idx] = layer.self_attn.k_norm.weight
+            q_states = q_states.float()
+            k_states = k_states.float()
+            qnorm_rsqrt = torch.rsqrt(q_states.pow(2).mean(-1, keepdim=True) + self.rms_norm_eps)
+            knorm_rsqrt = torch.rsqrt(k_states.pow(2).mean(-1, keepdim=True) + self.rms_norm_eps)
+            self.qnorm_rsqrt[layer_idx] = qnorm_rsqrt.squeeze(-1)
+            self.knorm_rsqrt[layer_idx] = knorm_rsqrt.squeeze(-1)
+            q_states = (q_states * qnorm_rsqrt) * (1.0 + layer.self_attn.q_norm.weight.float().unsqueeze(0).unsqueeze(0))
+            k_states = (k_states * knorm_rsqrt) * (1.0 + layer.self_attn.k_norm.weight.float().unsqueeze(0).unsqueeze(0))
+            q_states = q_states.to(torch.bfloat16)
+            k_states = k_states.to(torch.bfloat16)
+
+            if is_sliding:
+                q_states = (q_states * local_cos) + (rotate_half(q_states) * local_sin)
+                k_states = (k_states * local_cos) + (rotate_half(k_states) * local_sin)
+                attention_mask = sliding_attn_mask
+            else:
+                q_states = (q_states * global_cos) + (rotate_half(q_states) * global_sin)
+                k_states = (k_states * global_cos) + (rotate_half(k_states) * global_sin)
+                attention_mask = full_attn_mask
+
+            key_repeated = torch.repeat_interleave(k_states, repeats=self.n_heads // self.n_kv, dim=0)
+            attn_weights = torch.einsum("hqd,hkd->hqk", q_states, key_repeated) * self.attn_scaling + attention_mask
+            attn_weights = torch.softmax(attn_weights, dim=-1, dtype=torch.float32).to(torch.bfloat16)
+
+            # zzz, attn_weights2 = eager_attention_forward(
+            #     module = layer.self_attn,
+            #     query = q_states.unsqueeze(0),
+            #     key = k_states.unsqueeze(0),
+            #     value = torch.zeros((1, self.n_kv, self.n_tokens, self.d_head), device=q_states.device, dtype=q_states.dtype),
+            #     attention_mask = attention_mask.unsqueeze(0).unsqueeze(0),
+            # )
+
+            self.temp = attn_weights
             break
 
     @property
@@ -118,22 +173,31 @@ class PseudoLinearGemma3:
     @property
     def full_attention(self) -> list[int]:
         return [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0]
+    
+    @property
+    def sliding_window(self) -> int:
+        return 512
+    
+    @property
+    def attn_scaling(self) -> float:
+        return 0.0625
 
 def rotate_half(x):
-    assert len(x.shape) == 2
+    assert len(x.shape) == 3
     """Rotates half the hidden dims of the input."""
-    x1 = x[:, : x.shape[-1] // 2]
-    x2 = x[:, x.shape[-1] // 2 :]
+    x1 = x[:, :, : x.shape[-1] // 2]
+    x2 = x[:, :, x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
 
 def print_comparison(tokens, for_comparison=None):
     model = LanguageModel("google/gemma-3-1b-pt", device_map="auto", dtype="bfloat16")
     setattr(model.config, "_attn_implementation", "eager")
-    with model.trace(tokens):
-        value = model.model.layers[0].self_attn.k_proj.output.save()
-    value = value.reshape(5, 1, 256).permute(1, 0, 2)
+    with model.trace(tokens, output_attentions=True):  # type: ignore
+        # value = model.model.layers[0].self_attn.q_norm.output.save()
+        value = model.output.attentions[0].save()
     print(value)
     if for_comparison is not None:
+        print(for_comparison)
         print(value.shape, for_comparison.shape)
         print(for_comparison.to(value.device) / value)
 
