@@ -20,15 +20,15 @@ class PseudoLinearGemma3:
     full_attn_mask: torch.Tensor  # (n_tokens, n_tokens) -inf or 0
     sliding_attn_mask: torch.Tensor  # (n_tokens, n_tokens) -inf or 0
 
-    resid: torch.Tensor        # (n_layers, n_tokens, d_model)
+    resid: torch.Tensor        # (n_layers + 1, n_tokens, d_model)
 
     input_layernorm_weight: torch.Tensor  # (n_layers, d_model)
     input_layernorm_rsqrt: torch.Tensor   # (n_layers, n_tokens)
 
     qnorm_weight: torch.Tensor  # (n_layers, d_head)
     knorm_weight: torch.Tensor  # (n_layers, d_head)
-    qnorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_heads_per_kv, n_tokens, d_head)
-    knorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_tokens, d_head)
+    qnorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_heads_per_kv, n_tokens)
+    knorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_tokens)
     wq: torch.Tensor        # (n_layers, n_kv, n_heads_per_kv, d_model, d_head)
     wk: torch.Tensor        # (n_layers, n_kv, d_model, d_head)
     wv: torch.Tensor        # (n_layers, n_kv, d_model, d_head)
@@ -47,6 +47,11 @@ class PseudoLinearGemma3:
     gate_weight: torch.Tensor  # (n_layers, d_model, intermediate_size)
     up_weight: torch.Tensor  # (n_layers, d_model, intermediate_size)
     down_weight: torch.Tensor  # (n_layers, intermediate_size, d_model)
+    mlp_inp: torch.Tensor  # (n_layers, n_tokens, d_model)
+    gate: torch.Tensor  # (n_layers, n_tokens, intermediate_size)
+    down: torch.Tensor  # (n_layers, n_tokens, d_model)
+    up: torch.Tensor  # (n_layers, n_tokens, intermediate_size)
+    activated: torch.Tensor  # (n_layers, n_tokens, intermediate_size)
     post_ff_layernorm_weight: torch.Tensor  # (n_layers, d_model)
     post_ff_layernorm_rsqrt: torch.Tensor  # (n_layers, n_tokens)
 
@@ -58,7 +63,7 @@ class PseudoLinearGemma3:
         self.embed_scale = getattr(gemma.model.embed_tokens, "embed_scale").float().cpu()
 
         # set up some empty per-layer tensors that will be filled in later
-        self.resid = torch.zeros((self.n_layers, self.n_tokens, self.d_model))
+        self.resid = torch.zeros((self.n_layers + 1, self.n_tokens, self.d_model))
         self.input_layernorm_weight = torch.zeros((self.n_layers, self.d_model))
         self.input_layernorm_rsqrt = torch.zeros((self.n_layers, self.n_tokens))
         self.wq = torch.zeros((self.n_layers, self.n_kv, self.n_heads_per_kv, self.d_model, self.d_head))
@@ -68,8 +73,8 @@ class PseudoLinearGemma3:
         self.q_proj = torch.zeros((self.n_layers, self.n_kv, self.n_heads_per_kv, self.n_tokens, self.d_head))
         self.k_proj = torch.zeros((self.n_layers, self.n_kv, self.n_heads_per_kv, self.n_tokens, self.d_head))
         self.v_proj = torch.zeros((self.n_layers, self.n_kv, self.n_heads_per_kv, self.n_tokens, self.d_head))
-        self.qnorm_weight = torch.ones((self.n_layers, self.n_kv, self.n_heads_per_kv, self.d_head))
-        self.knorm_weight = torch.ones((self.n_layers, self.n_kv, self.d_head))
+        self.qnorm_weight = torch.ones((self.n_layers, self.d_head))
+        self.knorm_weight = torch.ones((self.n_layers, self.d_head))
         self.qnorm_rsqrt = torch.ones((self.n_layers, self.n_kv, self.n_heads_per_kv, self.n_tokens))
         self.knorm_rsqrt = torch.ones((self.n_layers, self.n_kv, self.n_tokens))
         self.attn_weights = torch.zeros((self.n_layers, self.n_kv, self.n_heads_per_kv, self.n_tokens, self.n_tokens))
@@ -81,6 +86,11 @@ class PseudoLinearGemma3:
         self.gate_weight = torch.zeros((self.n_layers, self.d_model, self.intermediate_size))
         self.up_weight = torch.zeros((self.n_layers, self.d_model, self.intermediate_size))
         self.down_weight = torch.zeros((self.n_layers, self.intermediate_size, self.d_model))
+        self.mlp_inp = torch.zeros((self.n_layers, self.n_tokens, self.d_model))
+        self.gate = torch.zeros((self.n_layers, self.n_tokens, self.intermediate_size))
+        self.down = torch.zeros((self.n_layers, self.n_tokens, self.d_model))
+        self.up = torch.zeros((self.n_layers, self.n_tokens, self.intermediate_size))
+        self.activated = torch.zeros((self.n_layers, self.n_tokens, self.intermediate_size))
         self.post_ff_layernorm_weight = torch.zeros((self.n_layers, self.d_model))
         self.post_ff_layernorm_rsqrt = torch.zeros((self.n_layers, self.n_tokens))
 
@@ -189,7 +199,7 @@ class PseudoLinearGemma3:
             self.post_attn_layernorm_weight[layer_idx,:] = layer.post_attention_layernorm.weight
             attn_output = attn_output.float()
             rsqrt = torch.rsqrt(attn_output.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
-            self.input_layernorm_rsqrt[layer_idx] = rsqrt
+            self.post_attn_layernorm_rsqrt[layer_idx] = rsqrt
             attn_output = (attn_output * rsqrt.unsqueeze(-1)) * (1.0 + layer.post_attention_layernorm.weight.float())
             attn_output = attn_output.to(torch.bfloat16)
 
@@ -204,15 +214,20 @@ class PseudoLinearGemma3:
             self.pre_ff_layernorm_rsqrt[layer_idx] = rsqrt
             ff_inp = (ff_inp * rsqrt.unsqueeze(-1)) * (1.0 + layer.pre_feedforward_layernorm.weight.float())
             ff_inp = ff_inp.to(torch.bfloat16)
+            self.mlp_inp[layer_idx,:,:] = ff_inp
 
             # mlp
             self.gate_weight[layer_idx,:,:] = layer.mlp.gate_proj.weight.T
             self.up_weight[layer_idx,:,:] = layer.mlp.up_proj.weight.T
             self.down_weight[layer_idx,:,:] = layer.mlp.down_proj.weight.T
             gate = torch.matmul(ff_inp, layer.mlp.gate_proj.weight.T)
+            self.gate[layer_idx,:,:] = gate
             up = torch.matmul(ff_inp, layer.mlp.up_proj.weight.T)
             activated = torch.nn.functional.gelu(gate, approximate="tanh") * up
             down = torch.matmul(activated, layer.mlp.down_proj.weight.T)
+            self.activated[layer_idx,:,:] = activated
+            self.down[layer_idx,:,:] = down
+            self.up[layer_idx,:,:] = up
 
             # post-feedforward layernorm
             self.post_ff_layernorm_weight[layer_idx,:] = layer.post_feedforward_layernorm.weight
@@ -225,6 +240,7 @@ class PseudoLinearGemma3:
             # add feedforward output back into residual stream
             resid = resid + down
             # self.temp = resid
+        self.resid[self.n_layers,:,:] = resid
 
     @property
     def n_tokens(self) -> int:
@@ -273,6 +289,25 @@ class PseudoLinearGemma3:
     @property
     def intermediate_size(self) -> int:
         return 6912
+    
+    @property
+    def alternating_resid(self) -> torch.Tensor:
+        return torch.stack([self.resid[:-1,None,:], self.post_attn_resid[:,None,:]], dim=1).reshape(self.n_layers * 2, self.n_tokens, self.d_model)
+    
+    @classmethod
+    def from_document(cls, document: str):
+        model = transformers.AutoModelForCausalLM.from_pretrained(
+            "google/gemma-3-1b-pt",
+            device_map="auto",
+            dtype="auto",
+        )
+        model.config._attn_implementation = "eager"
+        tokenizer = transformers.AutoTokenizer.from_pretrained(
+            "google/gemma-3-1b-pt",
+        )
+        assert isinstance(model, Gemma3ForCausalLM)
+        tokens = tokenizer(document, return_tensors="pt").input_ids[0,:].to(model.device)
+        return cls(model, tokens)
 
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
