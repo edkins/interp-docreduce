@@ -17,30 +17,38 @@ class PseudoLinearGemma3:
     position_embeddings_local_cos: torch.Tensor   # (n_tokens, d_head)
     position_embeddings_local_sin: torch.Tensor   # (n_tokens, d_head)
 
-    input_layernorm_weight: torch.Tensor  # (n_layers, d_model)
-
     full_attn_mask: torch.Tensor  # (n_tokens, n_tokens) -inf or 0
     sliding_attn_mask: torch.Tensor  # (n_tokens, n_tokens) -inf or 0
 
+    resid: torch.Tensor        # (n_layers, n_tokens, d_model)
+
+    input_layernorm_weight: torch.Tensor  # (n_layers, d_model)
+    input_layernorm_rsqrt: torch.Tensor   # (n_layers, n_tokens)
+
+    qnorm_weight: torch.Tensor  # (n_layers, d_head)
+    knorm_weight: torch.Tensor  # (n_layers, d_head)
+    qnorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_heads_per_kv, n_tokens, d_head)
+    knorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_tokens, d_head)
     wq: torch.Tensor        # (n_layers, n_kv, n_heads_per_kv, d_model, d_head)
     wk: torch.Tensor        # (n_layers, n_kv, d_model, d_head)
     wv: torch.Tensor        # (n_layers, n_kv, d_model, d_head)
     wo: torch.Tensor        # (n_layers, n_kv, n_heads_per_kv, d_head, d_model)
-    qnorm_weight: torch.Tensor  # (n_layers, d_head)
-    knorm_weight: torch.Tensor  # (n_layers, d_head)
-
-    resid: torch.Tensor        # (n_layers, n_tokens, d_model)
-    input_layernorm_rsqrt: torch.Tensor   # (n_layers, n_tokens)
     q_proj: torch.Tensor  # (n_layers, n_kv, n_heads_per_kv, n_tokens, d_head)
     k_proj: torch.Tensor  # (n_layers, n_kv, n_tokens, d_head)
     v_proj: torch.Tensor  # (n_layers, n_kv, n_tokens, d_head)
-    qnorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_heads_per_kv, n_tokens, d_head)
-    knorm_rsqrt: torch.Tensor  # (n_layers, n_kv, n_tokens, d_head)
+    attn_weights: torch.Tensor  # (n_layers, n_kv, n_heads_per_kv, n_tokens, n_tokens)
 
     post_attn_layernorm_weight: torch.Tensor  # (n_layers, d_model)
     post_attn_layernorm_rsqrt: torch.Tensor  # (n_layers, n_tokens)
+    post_attn_resid: torch.Tensor  # (n_layers, n_tokens, d_model)
 
-    temp: torch.Tensor  # for debugging only
+    pre_ff_layernorm_weight: torch.Tensor  # (n_layers, d_model)
+    pre_ff_layernorm_rsqrt: torch.Tensor  # (n_layers, n_tokens)
+    gate_weight: torch.Tensor  # (n_layers, d_model, intermediate_size)
+    up_weight: torch.Tensor  # (n_layers, d_model, intermediate_size)
+    down_weight: torch.Tensor  # (n_layers, intermediate_size, d_model)
+    post_ff_layernorm_weight: torch.Tensor  # (n_layers, d_model)
+    post_ff_layernorm_rsqrt: torch.Tensor  # (n_layers, n_tokens)
 
     def __init__(self, gemma: Gemma3ForCausalLM, tokens: torch.Tensor):
         assert len(tokens.shape) == 1, f"Expected 1D tensor, got {tokens.shape}"
@@ -49,6 +57,7 @@ class PseudoLinearGemma3:
         self.embedding = gemma.model.embed_tokens.weight
         self.embed_scale = getattr(gemma.model.embed_tokens, "embed_scale").float().cpu()
 
+        # set up some empty per-layer tensors that will be filled in later
         self.resid = torch.zeros((self.n_layers, self.n_tokens, self.d_model))
         self.input_layernorm_weight = torch.zeros((self.n_layers, self.d_model))
         self.input_layernorm_rsqrt = torch.zeros((self.n_layers, self.n_tokens))
@@ -63,6 +72,17 @@ class PseudoLinearGemma3:
         self.knorm_weight = torch.ones((self.n_layers, self.n_kv, self.d_head))
         self.qnorm_rsqrt = torch.ones((self.n_layers, self.n_kv, self.n_heads_per_kv, self.n_tokens))
         self.knorm_rsqrt = torch.ones((self.n_layers, self.n_kv, self.n_tokens))
+        self.attn_weights = torch.zeros((self.n_layers, self.n_kv, self.n_heads_per_kv, self.n_tokens, self.n_tokens))
+        self.post_attn_layernorm_weight = torch.zeros((self.n_layers, self.d_model))
+        self.post_attn_layernorm_rsqrt = torch.zeros((self.n_layers, self.n_tokens))
+        self.post_attn_resid = torch.zeros((self.n_layers, self.n_tokens, self.d_model))
+        self.pre_ff_layernorm_weight = torch.zeros((self.n_layers, self.d_model))
+        self.pre_ff_layernorm_rsqrt = torch.zeros((self.n_layers, self.n_tokens))
+        self.gate_weight = torch.zeros((self.n_layers, self.d_model, self.intermediate_size))
+        self.up_weight = torch.zeros((self.n_layers, self.d_model, self.intermediate_size))
+        self.down_weight = torch.zeros((self.n_layers, self.intermediate_size, self.d_model))
+        self.post_ff_layernorm_weight = torch.zeros((self.n_layers, self.d_model))
+        self.post_ff_layernorm_rsqrt = torch.zeros((self.n_layers, self.n_tokens))
 
         full_attn_mask = torch.triu(torch.full((self.n_tokens, self.n_tokens), -torch.inf, dtype=torch.bfloat16, device=tokens.device), diagonal=1)
         sliding_attn_mask = torch.full((self.n_tokens, self.n_tokens), -torch.inf, dtype=torch.bfloat16, device=tokens.device)
@@ -72,8 +92,8 @@ class PseudoLinearGemma3:
         self.sliding_attn_mask = sliding_attn_mask.float().cpu()
 
         resid = self.embedding[tokens] * self.embed_scale
-        self.resid[0] = resid
 
+        # rotary embeddings
         global_cos, global_sin = gemma.model.rotary_emb(resid.unsqueeze(0), torch.arange(self.n_tokens, device=tokens.device).unsqueeze(0))
         global_cos = global_cos[0]
         global_sin = global_sin[0]
@@ -87,13 +107,14 @@ class PseudoLinearGemma3:
 
         for layer_idx, layer in enumerate(gemma.model.layers):
             assert isinstance(layer, Gemma3DecoderLayer)
+            self.resid[layer_idx] = resid
             # input_layernorm
-            self.input_layernorm_weight[layer_idx] = layer.input_layernorm.weight
-            resid = resid.float()
-            rsqrt = torch.rsqrt(resid.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
-            self.input_layernorm_rsqrt[layer_idx] = rsqrt
-            resid = (resid * rsqrt.unsqueeze(-1)) * (1.0 + layer.input_layernorm.weight.float())
-            resid = resid.to(torch.bfloat16)
+            self.input_layernorm_weight[layer_idx,:] = layer.input_layernorm.weight
+            attn_inp = resid.float()
+            rsqrt = torch.rsqrt(attn_inp.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
+            self.input_layernorm_rsqrt[layer_idx,:] = rsqrt
+            attn_inp = (attn_inp * rsqrt.unsqueeze(-1)) * (1.0 + layer.input_layernorm.weight.float())
+            attn_inp = attn_inp.to(torch.bfloat16)
 
             is_sliding = self.full_attention[layer_idx] == 0
 
@@ -107,9 +128,9 @@ class PseudoLinearGemma3:
             self.wv[layer_idx,:,:,:] = wv.float().cpu()
             self.wo[layer_idx,:,:,:,:] = wo.float().cpu()
 
-            q_states = torch.einsum("td,hpdm->hptm", resid, wq)
-            k_states = torch.einsum("td,kdm->ktm", resid, wk)
-            v_states = torch.einsum("td,vdm->vtm", resid, wv)
+            q_states = torch.einsum("td,hpdm->hptm", attn_inp, wq)
+            k_states = torch.einsum("td,kdm->ktm", attn_inp, wk)
+            v_states = torch.einsum("td,vdm->vtm", attn_inp, wv)
 
             self.q_proj[layer_idx,:,:,:] = q_states
             self.k_proj[layer_idx,:,:,:] = k_states
@@ -142,9 +163,9 @@ class PseudoLinearGemma3:
             # attention weights
             attn_weights = torch.einsum("hpqd,hkd->hpqk", q_states, k_states) * self.attn_scaling + attention_mask
             attn_weights = torch.softmax(attn_weights, dim=-1, dtype=torch.float32).to(torch.bfloat16)
+            self.attn_weights[layer_idx,:,:,:,:] = attn_weights
             
             # attention output
-            print(attn_weights.dtype, v_states.dtype, attn_weights.shape, v_states.shape)
             # attn_output = torch.einsum("hpqk,hkd->hpqd", attn_weights, v_states)  # what we meant to do
             attn_output = torch.einsum("Hqk,Hkd->Hqd", attn_weights.reshape(self.n_kv * self.n_heads_per_kv, self.n_tokens, self.n_tokens), v_states.repeat_interleave(self.n_heads_per_kv, dim=0)).reshape(self.n_kv, self.n_heads_per_kv, self.n_tokens, self.d_head)  # numerically closer to what huggingface uses
 
@@ -160,13 +181,50 @@ class PseudoLinearGemma3:
 
             # attn_output = torch.einsum("hpqd,hpdm->qm")
             attn_output = torch.einsum("Hqd,Hdm->qm", attn_output.reshape(self.n_kv * self.n_heads_per_kv, self.n_tokens, self.d_head), wo.reshape(self.n_kv * self.n_heads_per_kv, self.d_head, self.d_model))
-            self.temp = attn_output
             # self.temp = v_states
             # self.temp = attn_weights
 
 
             # post-attention layernorm
-            break
+            self.post_attn_layernorm_weight[layer_idx,:] = layer.post_attention_layernorm.weight
+            attn_output = attn_output.float()
+            rsqrt = torch.rsqrt(attn_output.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
+            self.input_layernorm_rsqrt[layer_idx] = rsqrt
+            attn_output = (attn_output * rsqrt.unsqueeze(-1)) * (1.0 + layer.post_attention_layernorm.weight.float())
+            attn_output = attn_output.to(torch.bfloat16)
+
+            # add attention output back into residual stream
+            resid = resid + attn_output
+            self.post_attn_resid[layer_idx,:,:] = resid
+
+            # pre-feedforward layernorm
+            self.pre_ff_layernorm_weight[layer_idx,:] = layer.pre_feedforward_layernorm.weight
+            ff_inp = resid.float()
+            rsqrt = torch.rsqrt(ff_inp.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
+            self.pre_ff_layernorm_rsqrt[layer_idx] = rsqrt
+            ff_inp = (ff_inp * rsqrt.unsqueeze(-1)) * (1.0 + layer.pre_feedforward_layernorm.weight.float())
+            ff_inp = ff_inp.to(torch.bfloat16)
+
+            # mlp
+            self.gate_weight[layer_idx,:,:] = layer.mlp.gate_proj.weight.T
+            self.up_weight[layer_idx,:,:] = layer.mlp.up_proj.weight.T
+            self.down_weight[layer_idx,:,:] = layer.mlp.down_proj.weight.T
+            gate = torch.matmul(ff_inp, layer.mlp.gate_proj.weight.T)
+            up = torch.matmul(ff_inp, layer.mlp.up_proj.weight.T)
+            activated = torch.nn.functional.gelu(gate, approximate="tanh") * up
+            down = torch.matmul(activated, layer.mlp.down_proj.weight.T)
+
+            # post-feedforward layernorm
+            self.post_ff_layernorm_weight[layer_idx,:] = layer.post_feedforward_layernorm.weight
+            down = down.float()
+            rsqrt = torch.rsqrt(down.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
+            self.post_ff_layernorm_rsqrt[layer_idx,:] = rsqrt
+            down = (down * rsqrt.unsqueeze(-1)) * (1.0 + layer.post_feedforward_layernorm.weight.float())
+            down = down.to(torch.bfloat16)
+
+            # add feedforward output back into residual stream
+            resid = resid + down
+            # self.temp = resid
 
     @property
     def n_tokens(self) -> int:
@@ -211,6 +269,10 @@ class PseudoLinearGemma3:
     @property
     def attn_scaling(self) -> float:
         return 0.0625
+    
+    @property
+    def intermediate_size(self) -> int:
+        return 6912
 
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
@@ -218,20 +280,28 @@ def rotate_half(x):
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
 
-def print_comparison(tokens, for_comparison=None):
+def print_comparison(tokens, for_comparison: torch.Tensor):
     model = LanguageModel("google/gemma-3-1b-pt", device_map="auto", dtype="bfloat16")
     setattr(model.config, "_attn_implementation", "eager")
+    values = []
     with model.trace(tokens, output_attentions=True):  # type: ignore
-        # value = model.model.layers[0].self_attn.v_proj.output.save()
+        # value = model.model.layers[1].input_layernorm.input.save()
         # value = model.output.attentions[0].save()
-        value = model.model.layers[0].self_attn.o_proj.output.save()
-    print(value)
-    if for_comparison is not None:
-        print(for_comparison)
-        print(value.shape, for_comparison.shape)
-        div = for_comparison.to(value.device) / value
-        print(div)
-        print("min", torch.nan_to_num(div,1).min(), "max", torch.nan_to_num(div,1).max())
+        for i in range(26):
+            values.append(model.model.layers[i].input_layernorm.input.save())
+        # value = model.model.layers[25].post_feedforward_layernorm.output.save()
+
+    # div = for_comparison.to(value.device) / value
+    # print("min", torch.nan_to_num(div,1).min().item(), "max", torch.nan_to_num(div,1).max().item())
+
+    for i,value in enumerate(values):
+        # print(value)
+        if for_comparison is not None:
+            # print(for_comparison)
+            # print(value.shape, for_comparison[i].shape)
+            div = for_comparison[i].to(value.device) / value
+            # print(div)
+            print(i, "min", torch.nan_to_num(div,1).min().item(), "max", torch.nan_to_num(div,1).max().item())
 
 @torch.no_grad()
 def main():
@@ -254,13 +324,8 @@ def main():
     tokens = tokenizer(document_text, return_tensors="pt").input_ids[0,:].to(model.device)
     pseudo = PseudoLinearGemma3(model, tokens)
 
-    comparison = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True, output_attentions=True)
-    # print(pseudo.input_layernorm_rsqrt[0])
-    # print(comparison.hidden_states[0][0])
-    # print(pseudo.resid[0])
-
-    # print(comparison.attentions[0][0])
-    print_comparison(tokens, for_comparison=pseudo.temp)
+    # comparison = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True, output_attentions=True)
+    print_comparison(tokens, for_comparison=pseudo.resid)
 
 
 if __name__ == "__main__":
