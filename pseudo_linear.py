@@ -1,10 +1,21 @@
 import argparse
+from dataclasses import dataclass
+from typing import Self
 import torch
 from transformers import Gemma3ForCausalLM
 from transformers.models.gemma3.modeling_gemma3 import Gemma3DecoderLayer, eager_attention_forward
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 import transformers
 from nnsight import LanguageModel
+
+class MLPForwardResult:
+    mlp_inp: torch.Tensor  # (n_tokens, d_model)
+    gate: torch.Tensor  # (n_tokens, intermediate_size)
+    up: torch.Tensor  # (n_tokens, intermediate_size)
+    down: torch.Tensor  # (n_tokens, d_model)
+    activated: torch.Tensor  # (n_tokens, intermediate_size)
+    post_ff: torch.Tensor  # (n_tokens, d_model)
+    resid_post_ff: torch.Tensor  # (n_tokens, d_model)
 
 class PseudoLinearGemma3:
     tokens: torch.Tensor       # (n_tokens) int64
@@ -295,7 +306,7 @@ class PseudoLinearGemma3:
         return torch.stack([self.resid[:-1,None,:], self.post_attn_resid[:,None,:]], dim=1).reshape(self.n_layers * 2, self.n_tokens, self.d_model)
     
     @classmethod
-    def from_document(cls, document: str):
+    def from_document(cls, document: str, dump: bool = False) -> Self:
         model = transformers.AutoModelForCausalLM.from_pretrained(
             "google/gemma-3-1b-pt",
             device_map="auto",
@@ -307,7 +318,48 @@ class PseudoLinearGemma3:
         )
         assert isinstance(model, Gemma3ForCausalLM)
         tokens = tokenizer(document, return_tensors="pt").input_ids[0,:].to(model.device)
+
+        if dump:
+            line_start = 0
+            line = ""
+            for i, token in enumerate(tokens):
+                t = tokenizer.decode(token.item())
+                if t == "\n":
+                    print(f"{line_start:4}{line}")
+                    line = ""
+                    line_start = i
+                elif len(line) > 70:
+                    line += t
+                    print(f"{line_start:4}{line}")
+                    line = ""
+                    line_start = i
+                else:
+                    line += t
+
         return cls(model, tokens)
+
+    def mlp_forward(self, layer_idx: int, resid_post_attn: torch.Tensor) -> MLPForwardResult:
+        result = MLPForwardResult()
+
+        # pre-feedforward layernorm
+        ff_inp = resid_post_attn
+        rsqrt = torch.rsqrt(ff_inp.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
+        ff_inp = (ff_inp * rsqrt.unsqueeze(-1)) * (1.0 + self.pre_ff_layernorm_weight[layer_idx])
+        result.mlp_inp = ff_inp
+
+        # mlp
+        result.gate = torch.matmul(result.mlp_inp, self.gate_weight[layer_idx,:,:])
+        result.up = torch.matmul(result.mlp_inp, self.up_weight[layer_idx,:,:])
+        result.activated = torch.nn.functional.gelu(result.gate, approximate="tanh") * result.up
+        result.down = torch.matmul(result.activated, self.down_weight[layer_idx,:,:])
+
+        # post-feedforward layernorm
+        rsqrt = torch.rsqrt(result.down.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
+        result.post_ff = (result.down * rsqrt.unsqueeze(-1)) * (1.0 + self.post_ff_layernorm_weight[layer_idx])
+
+        # add feedforward output back into residual stream
+        result.resid_post_ff = resid_post_attn + result.post_ff
+        return result
 
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
