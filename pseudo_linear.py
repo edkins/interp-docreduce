@@ -19,6 +19,7 @@ class MLPForwardResult:
 
 class PseudoLinearGemma3:
     tokens: torch.Tensor       # (n_tokens) int64
+    token_strings: list[str]
 
     embedding: torch.Tensor    # (vocab_size, d_model)
     embed_scale: torch.Tensor  # scalar
@@ -66,10 +67,12 @@ class PseudoLinearGemma3:
     post_ff_layernorm_weight: torch.Tensor  # (n_layers, d_model)
     post_ff_layernorm_rsqrt: torch.Tensor  # (n_layers, n_tokens)
 
-    def __init__(self, gemma: Gemma3ForCausalLM, tokens: torch.Tensor):
+    def __init__(self, gemma: Gemma3ForCausalLM, tokens: torch.Tensor, token_strings: list[str]):
         assert len(tokens.shape) == 1, f"Expected 1D tensor, got {tokens.shape}"
         assert tokens.dtype == torch.int64, f"Expected int64 tensor, got {tokens.dtype}"
         self.tokens = tokens
+        self.token_strings = token_strings
+
         self.embedding = gemma.model.embed_tokens.weight
         self.embed_scale = getattr(gemma.model.embed_tokens, "embed_scale").float().cpu()
 
@@ -336,7 +339,8 @@ class PseudoLinearGemma3:
                 else:
                     line += t
 
-        return cls(model, tokens)
+        token_strings = [tokenizer.decode(t.item()) for t in tokens]
+        return cls(model, tokens, token_strings)
 
     def mlp_forward(self, layer_idx: int, resid_post_attn: torch.Tensor) -> MLPForwardResult:
         result = MLPForwardResult()
@@ -409,7 +413,7 @@ def main():
     assert isinstance(model, Gemma3ForCausalLM)
 
     tokens = tokenizer(document_text, return_tensors="pt").input_ids[0,:].to(model.device)
-    pseudo = PseudoLinearGemma3(model, tokens)
+    pseudo = PseudoLinearGemma3(model, tokens, [tokenizer.decode(t.item()) for t in tokens])
 
     # comparison = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True, output_attentions=True)
     print_comparison(tokens, for_comparison=pseudo.resid)
