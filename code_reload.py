@@ -27,10 +27,15 @@ def reload_activations_np(n_classes: int = 2) -> tuple[np.ndarray, np.ndarray]:
             assert value.shape[0] == doc_len
             X[doc_start:doc_start+doc_len,:] = value
 
-    if n_classes == 2:
-        y = classifications["comments"]
-    else:
-        y = classifications["comments"] + 2*(classifications["strings"] & ~classifications["comments"])
+    match n_classes:
+        case 2:
+            y = classifications["comments"]
+        case 3:
+            y = classifications["comments"] + 2*(classifications["strings"] & ~classifications["comments"])
+        case 4:
+            y = classifications["comments"] + 2*(classifications["strings"] & ~classifications["comments"]) + 2*classifications["commented_code"]
+        case _:
+            raise ValueError("n_classes must be 2, 3, or 4")
     return X, y
 
 def main():

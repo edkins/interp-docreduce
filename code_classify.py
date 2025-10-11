@@ -22,6 +22,7 @@ def main():
     doc_starts = []
     doc_lens = []
     comments = []
+    commented_code = []
     strings = []
     token_pos = []
     token_doc = []
@@ -32,12 +33,13 @@ def main():
             text = f.read()
         tokens = model.tokenizer(text, return_tensors="pt").input_ids[0,:]
         token_strings = [model.tokenizer.decode(t.item()) for t in tokens]
-        classified = get_python_token_types(["comment","string"], token_strings).cpu().numpy()
+        classified = get_python_token_types(["comment","string","commented_code"], token_strings).cpu().numpy()
 
         doc_starts.append(tokens_so_far)
         doc_lens.append(tokens.shape[0])
         assert classified.shape[1] == tokens.shape[0]
         comments.append(classified[0])
+        commented_code.append(classified[2])
         strings.append(classified[1])
         token_pos.append(np.arange(tokens.shape[0]))
         token_doc.append(np.full(tokens.shape[0], i))
@@ -50,6 +52,7 @@ def main():
                         doc_starts=np.array(doc_starts, dtype=np.int32),
                         doc_lens=np.array(doc_lens, dtype=np.int32),
                         comments=np.concatenate(comments),
+                        commented_code = np.concatenate(commented_code),
                         strings=np.concatenate(strings),
                         token_pos=np.concatenate(token_pos),
                         token_doc=np.concatenate(token_doc))

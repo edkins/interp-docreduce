@@ -10,6 +10,7 @@ dependencies = [
     "matplotlib>=3.10.6",
     "mplcursors>=0.7",
     "nnsight>=0.5.5",
+    "plotly>=6.3.1",
     "pyqt6>=6.9.1",
     "scikit-learn>=1.7.2",
     "torch>=2.8.0",

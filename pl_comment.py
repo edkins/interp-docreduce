@@ -17,7 +17,7 @@ def main():
 
     pseudo = PseudoLinearGemma3.from_document(document)
 
-    comments = get_python_token_types(["comment"], pseudo.token_strings)[0,:]
+    comments, commented_code = get_python_token_types(["comment","commented_code"], pseudo.token_strings)
     n_comments = comments.sum().item()
 
     # gate = pseudo.gate[2:-2,:,:].permute(1,0,2).reshape(pseudo.n_tokens, -1)
@@ -41,7 +41,10 @@ def main():
     prev_color = "0"
     for i, token in enumerate(pseudo.token_strings):
         if comments[i]:
-            color = "32"  # Green for comments
+            if commented_code[i]:
+                color = "34"  # Blue for commented-out code
+            else:
+                color = "32"  # Green for comments
         else:
             color = "0"
         if color != prev_color:
