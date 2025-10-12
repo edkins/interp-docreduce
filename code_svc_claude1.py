@@ -1,5 +1,6 @@
 import numpy as np
 import matplotlib.pyplot as plt
+from sklearn.preprocessing import StandardScaler
 from sklearn.manifold import TSNE, LocallyLinearEmbedding
 from sklearn.decomposition import PCA
 from sklearn.svm import SVC, LinearSVC
@@ -10,7 +11,7 @@ from code_reload import reload_activations_np
 LAYER=13
 DODGY_NEURON=1038   # very large neuron that messes things up
 
-def get_decision_directions(svm_model: SVC, X: np.ndarray, center_point: np.ndarray|None=None, epsilon:float=1e-5):
+def get_decision_directions(svm_model: SVC, X: np.ndarray, center_point: np.ndarray|None=None, epsilon:float=1e-5, return_curv: bool=True):
     """
     Extract two orthogonal directions that characterize the local geometry
     of an SVM decision boundary.
@@ -40,7 +41,6 @@ def get_decision_directions(svm_model: SVC, X: np.ndarray, center_point: np.ndar
     if center_point is None:
         center_point = np.mean(X, axis=0)
     assert center_point is not None
-    print("Center point: ", center_point)
     
     center_point = np.atleast_2d(center_point)
     
@@ -67,6 +67,9 @@ def get_decision_directions(svm_model: SVC, X: np.ndarray, center_point: np.ndar
         print("Gradient is zero; picking arbitrary direction.")
         gradient_direction = np.zeros(n_features)
         gradient_direction[0] = 1.0
+
+    if not return_curv:
+        return gradient_direction, None, center_point
     
     # Compute Hessian using central differences
     hessian = np.zeros((n_features, n_features))
@@ -117,6 +120,8 @@ def get_decision_directions(svm_model: SVC, X: np.ndarray, center_point: np.ndar
     # Get eigenvector with largest absolute eigenvalue
     max_idx = np.argmax(np.abs(eigenvalues))
     curvature_direction = eigenvectors[:, max_idx]
+
+    print(f"grad norm: {np.linalg.norm(gradient_direction)}, curv norm: {np.linalg.norm(curvature_direction)}, dot: {np.dot(gradient_direction, curvature_direction)}")
     
     # Make sure it's orthogonal to gradient (should be already, but numerical errors)
     curvature_direction = curvature_direction - np.dot(
@@ -156,10 +161,11 @@ def main():
     X[:,DODGY_NEURON] /= 100
     print("X shape: ", X.shape)
 
-    pca = PCA(n_components=min(500, X.shape[0]))
+    pca = PCA(n_components=min(400, X.shape[0]))
     X = pca.fit_transform(X)
-    print("Explained variance ratio (first 20 PCA components): ", pca.explained_variance_ratio_[:20])
     print(f"Cumulative explained variance (all {X.shape[1]} kept PCA components): ", np.sum(pca.explained_variance_ratio_))
+
+    X = StandardScaler().fit_transform(X)
 
     # resid post attention
     # print("Fitting linear SVC...")
@@ -168,8 +174,8 @@ def main():
     # print("Done.")
     # linear_decision_function = lsvc.decision_function(X)
     print("Fitting nonlinear SVC...")
-    # svc = SVC(kernel="rbf", max_iter=3000, gamma=1e-6)
-    svc = SVC(kernel="poly", max_iter=5000, gamma=1e-6, degree=3)
+    # svc = SVC(kernel="rbf", max_iter=6000, gamma="scale", C=1)
+    svc = SVC(kernel="rbf", max_iter=6000, gamma="scale", C=3)
     svc.fit(X, y == 3)
     print("Done.")
     decision_function = svc.decision_function(X)
@@ -179,22 +185,28 @@ def main():
     centre_point = np.mean(support_vectors, axis=0)
 
     print("Getting decision directions...")
-    grad_dir, curv_dir, center_point = get_decision_directions(svc, X, center_point=centre_point)
-    print(np.linalg.norm(grad_dir), np.linalg.norm(curv_dir), np.dot(grad_dir, curv_dir))
-    with open("grad_dir.npy", "wb") as f:
-        np.savez(f, grad_dir=grad_dir, curv_dir=curv_dir, center_point=center_point, allow_pickle=False)
+    return_curv = True
+    grad_dir, curv_dir, center_point = get_decision_directions(svc, X, center_point=centre_point, return_curv=return_curv, epsilon=1e-4)
 
     X_grad = (X - center_point.reshape(1,-1)) @ grad_dir
-    X_curv = (X - center_point.reshape(1,-1)) @ curv_dir
+    fig, ax = plt.subplots(1, 3 if return_curv else 1, figsize=(20,10), squeeze=False)
 
-    fig, ax = plt.subplots(1, 1, figsize=(20,10), squeeze=False)
     s = 4
     ax[0,0].set_ylabel("Decision direction - gradient")
-    ax[0,0].set_xlabel("Decision direction - curvature")
+    ax[0,0].set_xlabel("Decision function")
     # ax[0,0].hlines(0, color='gray', linestyle='dashed', alpha=0.5, xmin=-30, xmax=30)
-    colors = [("red" if yv==3 else "blue") if sv else "grey" for sv,yv in zip(c,y)]
-    ax[0,0].scatter(X_curv[:n_code], X_grad[:n_code], alpha=0.5, s=s, label="code", c=colors[:n_code])
-    ax[0,0].scatter(X_curv[n_code:], X_grad[n_code:], alpha=0.5, s=s, label="commented_code", c=colors[n_code:])
+    # colors = [("red" if yv==3 else "blue") if sv else "grey" for sv,yv in zip(c,y)]
+    colors = [("red" if yv==3 else "blue") for sv,yv in zip(c,y)]
+    ax[0,0].scatter(decision_function[:n_code], X_grad[:n_code], alpha=0.5, s=s, label="code", c=colors[:n_code])
+    ax[0,0].scatter(decision_function[n_code:], X_grad[n_code:], alpha=0.5, s=s, label="commented_code", c=colors[n_code:])
+    if return_curv:
+        X_curv = (X - center_point.reshape(1,-1)) @ curv_dir
+        ax[0,1].set_xlabel("Decision direction - curvature")
+        ax[0,1].set_ylabel("Decision direction - gradient")
+        ax[0,1].scatter(X_curv[:n_code], X_grad[:n_code], alpha=0.5, s=s, label="code", c=colors[:n_code])
+        ax[0,1].scatter(X_curv[n_code:], X_grad[n_code:], alpha=0.5, s=s, label="commented_code", c=colors[n_code:])
+        ax[0,2].scatter(X_curv[decision_function >= 0], X_grad[decision_function >= 0], alpha=0.5, s=s, label="code", c=["green"] * X_curv[decision_function >= 0].shape[0])
+        ax[0,2].scatter(X_curv[decision_function < 0], X_grad[decision_function < 0], alpha=0.5, s=s, label="commented_code", c=["orange"] * X_curv[decision_function < 0].shape[0])
     plt.tight_layout()
     plt.show()
 
