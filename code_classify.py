@@ -24,6 +24,7 @@ def main():
     comments = []
     commented_code = []
     strings = []
+    tokenss = []
     token_pos = []
     token_doc = []
     tokens_so_far = 0
@@ -41,6 +42,7 @@ def main():
         comments.append(classified[0])
         commented_code.append(classified[2])
         strings.append(classified[1])
+        tokenss.append(tokens.cpu().numpy())
         token_pos.append(np.arange(tokens.shape[0]))
         token_doc.append(np.full(tokens.shape[0], i))
 
@@ -52,8 +54,9 @@ def main():
                         doc_starts=np.array(doc_starts, dtype=np.int32),
                         doc_lens=np.array(doc_lens, dtype=np.int32),
                         comments=np.concatenate(comments),
-                        commented_code = np.concatenate(commented_code),
+                        commented_code=np.concatenate(commented_code),
                         strings=np.concatenate(strings),
+                        tokens=np.concatenate(tokenss),
                         token_pos=np.concatenate(token_pos),
                         token_doc=np.concatenate(token_doc))
 

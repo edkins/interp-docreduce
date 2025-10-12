@@ -18,7 +18,6 @@ def main():
         dtype="auto",
     )
     gate_matrix = model.model.layers[LAYER].mlp.gate_proj.weight.float().cpu().numpy()
-    up_matrix = model.model.layers[LAYER].mlp.up_proj.weight.float().cpu().numpy()
     model = None
 
     np.random.seed(42)
@@ -62,11 +61,29 @@ def main():
     auc = roc_auc_score(y_test, y_pred)
     print(f"Gate AUC {max(auc,1-auc):.4f}")
 
+    lr_resid_sparse = LogisticRegression(penalty="l1", solver="saga", C=0.003)
+    lr_resid_sparse.fit(Xr_train, y_train)
+    y_pred = lr_resid_sparse.predict_proba(Xr_test)[:,1]
+    auc = roc_auc_score(y_test, y_pred)
+    print(f"Residual sparse AUC {max(auc,1-auc):.4f}")
+    for j in np.argsort(np.abs(lr_resid_sparse.coef_))[0,::-1][:20]:
+        print(f"{j:4d} {lr_resid_sparse.coef_[0,j]:.4f}    ", end="")
+    print()
+
+    lr_gate_sparse = LogisticRegression(penalty="l1", solver="saga", C=0.003)
+    lr_gate_sparse.fit(X_train, y_train)
+    y_pred = lr_gate_sparse.predict_proba(X_test)[:,1]
+    auc = roc_auc_score(y_test, y_pred)
+    print(f"Gate sparse AUC {max(auc,1-auc):.4f}")
+    for j in np.argsort(np.abs(lr_gate_sparse.coef_))[0,::-1][:20]:
+        print(f"{j:4d} {lr_gate_sparse.coef_[0,j]:.4f}    ", end="")
+    print()
+
     quality = np.abs(X_train[y_train==0,:].mean(axis=0) - X_train[y_train==1,:].mean(axis=0)) / (X_train[y_train==0,:].std(axis=0) + X_train[y_train==1,:].std(axis=0) + 1e-10)
-    best = np.argsort(quality)[::-1][:50]
+    best = np.argsort(quality)[::-1][:20]
     for neuron in best:
         auc = roc_auc_score(y_test, X_test[:,neuron])
-        print(f"Neuron {neuron:04d} AUC {max(auc,1-auc):.4f} quality {quality[neuron]:.4f}")
+        print(f"Neuron {neuron:04d} AUC {max(auc,1-auc):.4f}")
 
 
 if __name__ == "__main__":

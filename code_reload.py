@@ -5,6 +5,10 @@ LAYER = 13
 ACTIVATIONS = f"activations/codeparrot_python_ffinp{LAYER}"
 CLASSIFICATION = f"activations/codeparrot_python_classification.npz"
 
+def reload_tokens_np() -> np.ndarray:
+    classifications = np.load(CLASSIFICATION)
+    return classifications["tokens"]
+
 def reload_activations_np(n_classes: int = 2, quick_for_testing: bool = False) -> tuple[np.ndarray, np.ndarray]:
     paths = []
     with os.scandir(ACTIVATIONS) as entries:
