@@ -1,17 +1,21 @@
 import os
+from typing import Literal
 import numpy as np
 
 LAYER = 13
-ACTIVATIONS = f"activations/codeparrot_python_ffinp{LAYER}"
 CLASSIFICATION = f"activations/codeparrot_python_classification.npz"
 
 def reload_tokens_np() -> np.ndarray:
     classifications = np.load(CLASSIFICATION)
     return classifications["tokens"]
 
-def reload_activations_np(n_classes: int = 2, quick_for_testing: bool = False) -> tuple[np.ndarray, np.ndarray]:
+def reload_activations_np(
+        n_classes: int = 2,
+        quick_for_testing: bool = False,
+        place: Literal["residpa","ffinp"] = "ffinp") -> tuple[np.ndarray, np.ndarray]:
     paths = []
-    with os.scandir(ACTIVATIONS) as entries:
+    activations_dir = f"activations/codeparrot_python_{place}{LAYER}"
+    with os.scandir(activations_dir) as entries:
         for entry in entries:
             if entry.is_file() and entry.name.endswith(f".npz"):
                 paths.append(entry.path)
