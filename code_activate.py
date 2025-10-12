@@ -1,5 +1,4 @@
 import os
-from typing import Literal
 from nnsight import LanguageModel
 import torch
 import numpy as np

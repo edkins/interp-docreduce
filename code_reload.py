@@ -5,7 +5,7 @@ LAYER = 13
 ACTIVATIONS = f"activations/codeparrot_python_ffinp{LAYER}"
 CLASSIFICATION = f"activations/codeparrot_python_classification.npz"
 
-def reload_activations_np(n_classes: int = 2) -> tuple[np.ndarray, np.ndarray]:
+def reload_activations_np(n_classes: int = 2, quick_for_testing: bool = False) -> tuple[np.ndarray, np.ndarray]:
     paths = []
     with os.scandir(ACTIVATIONS) as entries:
         for entry in entries:
@@ -13,10 +13,15 @@ def reload_activations_np(n_classes: int = 2) -> tuple[np.ndarray, np.ndarray]:
                 paths.append(entry.path)
     
     classifications = np.load(CLASSIFICATION)
-    n_tokens = classifications["comments"].shape[0]
+    if quick_for_testing:
+        n_tokens = classifications["doc_starts"][20]
+        n_paths = 1
+    else:
+        n_tokens = classifications["comments"].shape[0]
+        n_paths = len(paths)
     
     X = np.zeros((n_tokens, 1152), dtype=np.float32)
-    for path in sorted(paths):
+    for path in sorted(paths)[:n_paths]:
         data = np.load(path)
         print(path)
         for key, value in data.items():
@@ -36,6 +41,10 @@ def reload_activations_np(n_classes: int = 2) -> tuple[np.ndarray, np.ndarray]:
             y = classifications["comments"] + 2*(classifications["strings"] & ~classifications["comments"]) + 2*classifications["commented_code"]
         case _:
             raise ValueError("n_classes must be 2, 3, or 4")
+        
+    if quick_for_testing:
+        y = y[:n_tokens]
+
     return X, y
 
 def main():
