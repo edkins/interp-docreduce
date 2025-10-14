@@ -1,5 +1,6 @@
 import numpy as np
 import matplotlib.pyplot as plt
+from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 from sklearn.manifold import TSNE, LocallyLinearEmbedding
 from sklearn.decomposition import PCA
@@ -177,6 +178,14 @@ def main():
     linear_decision_function = lsvc.decision_function(X)
     grad_dir = lsvc.coef_.flatten()
     grad_dir = grad_dir / np.linalg.norm(grad_dir)
+
+    # print("Fitting logistic regression...")
+    # lr = LogisticRegression()
+    # lr.fit(X, y == 3)
+    # grad_dir = lr.coef_.flatten()
+    # grad_dir = grad_dir / np.linalg.norm(grad_dir)
+    # print("Done.")
+
     print("Fitting nonlinear SVC...")
     # svc = SVC(kernel="rbf", max_iter=6000, gamma="scale", C=1)
     svc = SVC(kernel="rbf", max_iter=6000, gamma="scale", C=3)

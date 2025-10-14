@@ -12,3 +12,4 @@ wheels/
 # Other files to ignore
 /documents/
 /activations/
+/pipelines/
