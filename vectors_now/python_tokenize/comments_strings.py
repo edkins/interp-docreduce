@@ -5,7 +5,22 @@ class StringType:
     quoting: int
     f: bool
     r: bool
+    b: bool
+    u: bool
     curlies: int = 0
+
+    @property
+    def prefix_len(self) -> int:
+        count = 0
+        if self.f:
+            count += 1
+        if self.r:
+            count += 1
+        if self.b:
+            count += 1
+        if self.u:
+            count += 1
+        return count
 
 @dataclass
 class SyntacticEvent:
@@ -18,13 +33,15 @@ def pretty_print(code: bytes) -> None:
     colors = {
         "comment_start": "\033[32m",
         "comment_end": "\033[32m",
+        "string_prefix": "\033[32;44m",
         "string_start": "\033[33;44m",
         "string_end": "\033[37;44m",
         "backslash": "\033[33m",
         "escaped_curly": "\033[33m",
         "fstring_code_start": "\033[35m",
         "fstring_code_end": "\033[35m",
-        "code_curly": "\033[36m",
+        "curly_open": "\033[36m",
+        "curly_close": "\033[36m",
         "error": "\033[37;41m",
         "warning": "\033[33;41m",
     }
@@ -52,18 +69,22 @@ def just_comments_and_strings(code: bytes) -> list[SyntacticEvent]:
         def get_string_type(quoting: int) -> StringType:
             f = False
             r = False
+            b = False
+            u = False
             j = pos - 1
-            while j >= 0:
+            while j >= 0 and j >= pos - 3:
                 if code[j:j+1] in b"fF":
                     f = True
                 elif code[j:j+1] in b"rR":
                     r = True
                 elif code[j:j+1] in b"bB":
-                    pass
+                    b = True
+                elif code[j:j+1] in b"uU":
+                    u = True
                 else:
                     break
                 j -= 1
-            return StringType(quoting=quoting, f=f, r=r)
+            return StringType(quoting=quoting, f=f, r=r, b=b, u=u)
         if pos + 1 < len(code):
             next = code[pos+1:pos+2]
         else:
@@ -113,18 +134,23 @@ def just_comments_and_strings(code: bytes) -> list[SyntacticEvent]:
                 else:
                     state = "code"
                     result.append(SyntacticEvent(pos=pos, kind="fstring_code_start"))
-            case b"{" if state == "code" and len(string_stack) > 0:
-                assert string_stack[-1].f
-                string_stack[-1].curlies += 1
-                result.append(SyntacticEvent(pos=pos, kind="code_curly"))
-            case b"}" if state == "code" and len(string_stack) > 0:
-                assert string_stack[-1].f
-                if string_stack[-1].curlies >= 1:
-                    string_stack[-1].curlies -= 1
-                    result.append(SyntacticEvent(pos=pos, kind="code_curly"))
-                elif string_stack[-1].curlies == 0:
-                    state = "string"
-                    result.append(SyntacticEvent(pos=pos, kind="fstring_code_end"))
+            case b"{" if state == "code":
+                if len(string_stack) > 0:
+                    assert string_stack[-1].f
+                    string_stack[-1].curlies += 1
+                    # Still track curly brackets outside of f-strings, since we'll need them later anyway
+                result.append(SyntacticEvent(pos=pos, kind="curly_open"))
+            case b"}" if state == "code":
+                if len(string_stack) > 0:
+                    assert string_stack[-1].f
+                    if string_stack[-1].curlies >= 1:
+                        string_stack[-1].curlies -= 1
+                        result.append(SyntacticEvent(pos=pos, kind="curly_close"))
+                    elif string_stack[-1].curlies == 0:
+                        state = "string"
+                        result.append(SyntacticEvent(pos=pos, kind="fstring_code_end"))
+                else:
+                    result.append(SyntacticEvent(pos=pos, kind="curly_close"))
             case b"}" if state == "string" and string_stack[-1].f:
                 if next == b"}":
                     skip_to = pos + 1
@@ -140,6 +166,8 @@ def just_comments_and_strings(code: bytes) -> list[SyntacticEvent]:
                 else:
                     string_stack.append(get_string_type(quoting=1))
                 state = "string"
+                if string_stack[-1].prefix_len > 0:
+                    result.append(SyntacticEvent(pos=pos - string_stack[-1].prefix_len, kind="string_prefix", string_type=string_stack[-1]))
                 result.append(SyntacticEvent(pos=pos, kind="string_start", string_type=string_stack[-1]))
             case b"'" if state == "string" and string_stack[-1].quoting == 1:
                 state = "code"
@@ -157,6 +185,8 @@ def just_comments_and_strings(code: bytes) -> list[SyntacticEvent]:
                 else:
                     string_stack.append(get_string_type(quoting=2))
                 state = "string"
+                if string_stack[-1].prefix_len > 0:
+                    result.append(SyntacticEvent(pos=pos - string_stack[-1].prefix_len, kind="string_prefix", string_type=string_stack[-1]))
                 result.append(SyntacticEvent(pos=pos, kind="string_start", string_type=string_stack[-1]))
             case b'"' if state == "string" and string_stack[-1].quoting == 2:
                 state = "code"
