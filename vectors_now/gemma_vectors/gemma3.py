@@ -3,7 +3,7 @@ import re
 from typing import Callable, Literal
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, Gemma3ForCausalLM
-from transformers.models.gemma3.modeling_gemma3 import Gemma3DecoderLayer
+from transformers.models.gemma3.modeling_gemma3 import Gemma3DecoderLayer, apply_rotary_pos_emb
 
 # N_TOKENS=643619
 VOCAB_SIZE=262144
@@ -35,11 +35,19 @@ def layernorm(inp: torch.Tensor, layernorm_weight: torch.Tensor):
     inpf = (inpf * rsqrt) * (1.0 + layernorm_weight.float())
     return inpf.to(torch.bfloat16)
 
-def rotate_half(x):
+def rotate_half(x: torch.Tensor) -> torch.Tensor:
     """Rotates half the hidden dims of the input."""
     x1 = x[..., : x.shape[-1] // 2]
     x2 = x[..., x.shape[-1] // 2 :]
     return torch.cat((-x2, x1), dim=-1)
+
+def attn(query: torch.Tensor, key: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+    assert query.dim() == 4
+    assert key.dim() == 3
+    n_tokens = query.shape[-2]
+    assert key.shape[-2] == n_tokens
+    a = torch.matmul(query.reshape(1, -1, query.shape[-2], query.shape[-1]), key.unsqueeze(0).transpose(2, 3))
+    return torch.softmax(a * ATTN_SCALING + mask, dim=-1, dtype=torch.float32).reshape(N_KV, N_HEADS_PER_KV, n_tokens, n_tokens).to(torch.bfloat16)
 
 def full_graph() -> list[Node]:
     result = [
@@ -56,7 +64,7 @@ def full_graph() -> list[Node]:
 
         Node(name="local_cos", parents=(), calc=None, shape=("n_tokens", "d_head")),
         Node(name="local_sin", parents=(), calc=None, shape=("n_tokens", "d_head")),
-        Node(name="local_attn_mask", parents=(), calc=None, shape=("n_tokens", "n_tokens")),
+        Node(name="local_attn_mask", parents=(), calc=None, shape=("n_tokens", "n_tokens"), dtype=torch.float32),
         Node(name="global_cos", parents=(), calc=None, shape=("n_tokens", "d_head")),
         Node(name="global_sin", parents=(), calc=None, shape=("n_tokens", "d_head")),
         Node(name="global_attn_mask", parents=(), calc=None, shape=("n_tokens", "n_tokens")),
@@ -102,7 +110,7 @@ def full_graph() -> list[Node]:
                 name=f"attn_weights{i}",
                 parents=(f"q_rotated{i}", f"k_rotated{i}", f"{locality}_attn_mask"),
                 shape=("n_kv", "n_heads_per_kv", "n_tokens", "n_tokens"),
-                calc=lambda inp: torch.softmax(torch.einsum("hpqd,hkd->hpqk", inp[0], inp[1]) * ATTN_SCALING + inp[2], dim=-1, dtype=torch.float32).to(torch.bfloat16),
+                calc=lambda inp: attn(inp[0], inp[1], inp[2]),
                 full_calc=True,
             ),
             Node(
@@ -137,199 +145,6 @@ def full_graph() -> list[Node]:
         ])
     return result
 
-# @dataclass
-# class Ask:
-#     resid: list[int] | None = None
-#     attn_in: list[int] | None = None
-#     q: list[int] | None = None
-#     k: list[int] | None = None
-#     v: list[int] | None = None
-#     attn: list[int] | None = None
-#     attn_out: list[int] | None = None
-#     resid_pa: list[int] | None = None
-#     ff_in: list[int] | None = None
-#     gate: list[int] | None = None
-#     up: list[int] | None = None
-#     activated: list[int] | None = None
-#     down: list[int] | None = None
-#     ff_out: list[int] | None = None
-
-#     def need(self, layer: int, pos: int, status: Status) -> tuple[bool, Status]:
-#         pass
-
-#     def has(self, layer: int, pos: int) -> bool:
-#         return any(
-#             i >= pos and pos_list is not None and layer in pos_list
-#             for i, pos_list in enumerate([
-#                 self.resid,
-#                 self.attn_in,
-#                 self.q,
-#                 self.k,
-#                 self.v,
-#                 self.attn,
-#                 self.attn_out,
-#                 self.resid_pa,
-#                 self.ff_in,
-#                 self.gate,
-#                 self.up,
-#                 self.activated,
-#                 self.down,
-#                 self.ff_out,
-#             ])
-#         )
-
-# @dataclass
-# class Answer:
-#     resid: torch.Tensor
-#     attn_in: torch.Tensor
-#     q: torch.Tensor
-#     k: torch.Tensor
-#     v: torch.Tensor
-#     attn: torch.Tensor
-#     attn_out: torch.Tensor
-#     resid_pa: torch.Tensor
-#     ff_in: torch.Tensor
-#     gate: torch.Tensor
-#     up: torch.Tensor
-#     activated: torch.Tensor
-#     down: torch.Tensor
-#     ff_out: torch.Tensor
-
-# def _layer_forward(
-#         resid: torch.Tensor,
-#         layer: int,
-#         gemma_layer: Gemma3DecoderLayer,
-#         doc_starts: torch.Tensor,
-#         ask: Ask,
-#         answer: Answer,
-# ) -> torch.Tensor:
-#     self.input_layernorm_weight[layer_idx,:] = layer.input_layernorm.weight
-#     attn_inp = resid.float()
-#     rsqrt = torch.rsqrt(attn_inp.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
-#     self.input_layernorm_rsqrt[layer_idx,:] = rsqrt
-#     attn_inp = (attn_inp * rsqrt.unsqueeze(-1)) * (1.0 + layer.input_layernorm.weight.float())
-#     attn_inp = attn_inp.to(torch.bfloat16)
-
-#     is_sliding = self.full_attention[layer_idx] == 0
-
-#     # q_proj, k_proj and v_proj
-#     wq = layer.self_attn.q_proj.weight.reshape(self.n_kv, self.n_heads_per_kv, self.d_head, self.d_model).permute(0, 1, 3, 2)
-#     wk = layer.self_attn.k_proj.weight.reshape(self.n_kv, self.d_head, self.d_model).permute(0, 2, 1)
-#     wv = layer.self_attn.v_proj.weight.reshape(self.n_kv, self.d_head, self.d_model).permute(0, 2, 1)
-#     wo = layer.self_attn.o_proj.weight.reshape(self.d_model, self.n_kv, self.n_heads_per_kv, self.d_head).permute(1, 2, 3, 0)
-#     self.wq[layer_idx,:,:,:,:] = wq.float().cpu()
-#     self.wk[layer_idx,:,:,:] = wk.float().cpu()
-#     self.wv[layer_idx,:,:,:] = wv.float().cpu()
-#     self.wo[layer_idx,:,:,:,:] = wo.float().cpu()
-
-#     q_states = torch.einsum("td,hpdm->hptm", attn_inp, wq)
-#     k_states = torch.einsum("td,kdm->ktm", attn_inp, wk)
-#     v_states = torch.einsum("td,vdm->vtm", attn_inp, wv)
-
-#     self.q_proj[layer_idx,:,:,:] = q_states
-#     self.k_proj[layer_idx,:,:,:] = k_states
-#     self.v_proj[layer_idx,:,:,:] = v_states
-
-#     # q_norm and k_norm (no v_norm)
-#     self.qnorm_weight[layer_idx] = layer.self_attn.q_norm.weight
-#     self.knorm_weight[layer_idx] = layer.self_attn.k_norm.weight
-#     q_states = q_states.float()
-#     k_states = k_states.float()
-#     qnorm_rsqrt = torch.rsqrt(q_states.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
-#     knorm_rsqrt = torch.rsqrt(k_states.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
-#     self.qnorm_rsqrt[layer_idx] = qnorm_rsqrt
-#     self.knorm_rsqrt[layer_idx] = knorm_rsqrt
-#     q_states = (q_states * qnorm_rsqrt.unsqueeze(-1)) * (1.0 + layer.self_attn.q_norm.weight.float())
-#     k_states = (k_states * knorm_rsqrt.unsqueeze(-1)) * (1.0 + layer.self_attn.k_norm.weight.float())
-#     q_states = q_states.to(torch.bfloat16)
-#     k_states = k_states.to(torch.bfloat16)
-
-#     # apply rotary embeddings to k and q
-#     if is_sliding:
-#         q_states = (q_states * local_cos) + (rotate_half(q_states) * local_sin)
-#         k_states = (k_states * local_cos) + (rotate_half(k_states) * local_sin)
-#         attention_mask = sliding_attn_mask
-#     else:
-#         q_states = (q_states * global_cos) + (rotate_half(q_states) * global_sin)
-#         k_states = (k_states * global_cos) + (rotate_half(k_states) * global_sin)
-#         attention_mask = full_attn_mask
-
-#     # attention weights
-#     attn_weights = torch.einsum("hpqd,hkd->hpqk", q_states, k_states) * self.attn_scaling + attention_mask
-#     attn_weights = torch.softmax(attn_weights, dim=-1, dtype=torch.float32).to(torch.bfloat16)
-#     self.attn_weights[layer_idx,:,:,:,:] = attn_weights
-    
-#     # attention output
-#     # attn_output = torch.einsum("hpqk,hkd->hpqd", attn_weights, v_states)  # what we meant to do
-#     attn_output = torch.einsum("Hqk,Hkd->Hqd", attn_weights.reshape(self.n_kv * self.n_heads_per_kv, self.n_tokens, self.n_tokens), v_states.repeat_interleave(self.n_heads_per_kv, dim=0)).reshape(self.n_kv, self.n_heads_per_kv, self.n_tokens, self.d_head)  # numerically closer to what huggingface uses
-
-#     # attn_output, attn_weights2 = eager_attention_forward(
-#     #     module = layer.self_attn,
-#     #     query = q_states.unsqueeze(0),
-#     #     key = k_states.unsqueeze(0),
-#     #     value = torch.zeros((1, self.n_kv, self.n_tokens, self.d_head), device=q_states.device, dtype=q_states.dtype),
-#     #     attention_mask = attention_mask.unsqueeze(0).unsqueeze(0),
-#     # )
-
-#     # self.temp = attn_output.permute(0,2,1,3).reshape(self.n_kv, self.n_tokens, self.d_head * self.n_heads_per_kv)
-
-#     # attn_output = torch.einsum("hpqd,hpdm->qm")
-#     attn_output = torch.einsum("Hqd,Hdm->qm", attn_output.reshape(self.n_kv * self.n_heads_per_kv, self.n_tokens, self.d_head), wo.reshape(self.n_kv * self.n_heads_per_kv, self.d_head, self.d_model))
-#     # self.temp = v_states
-#     # self.temp = attn_weights
-
-
-#     # post-attention layernorm
-#     self.post_attn_layernorm_weight[layer_idx,:] = layer.post_attention_layernorm.weight
-#     attn_output = attn_output.float()
-#     rsqrt = torch.rsqrt(attn_output.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
-#     self.post_attn_layernorm_rsqrt[layer_idx] = rsqrt
-#     attn_output = (attn_output * rsqrt.unsqueeze(-1)) * (1.0 + layer.post_attention_layernorm.weight.float())
-#     attn_output = attn_output.to(torch.bfloat16)
-
-#     # add attention output back into residual stream
-#     resid = resid + attn_output
-#     self.post_attn_resid[layer_idx,:,:] = resid
-
-#     # pre-feedforward layernorm
-#     self.pre_ff_layernorm_weight[layer_idx,:] = layer.pre_feedforward_layernorm.weight
-#     ff_inp = resid.float()
-#     rsqrt = torch.rsqrt(ff_inp.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
-#     self.pre_ff_layernorm_rsqrt[layer_idx] = rsqrt
-#     ff_inp = (ff_inp * rsqrt.unsqueeze(-1)) * (1.0 + layer.pre_feedforward_layernorm.weight.float())
-#     ff_inp = ff_inp.to(torch.bfloat16)
-#     self.mlp_inp[layer_idx,:,:] = ff_inp
-
-#     # mlp
-#     self.gate_weight[layer_idx,:,:] = layer.mlp.gate_proj.weight.T
-#     self.up_weight[layer_idx,:,:] = layer.mlp.up_proj.weight.T
-#     self.down_weight[layer_idx,:,:] = layer.mlp.down_proj.weight.T
-#     gate = torch.matmul(ff_inp, layer.mlp.gate_proj.weight.T)
-#     self.gate[layer_idx,:,:] = gate
-#     up = torch.matmul(ff_inp, layer.mlp.up_proj.weight.T)
-#     activated = torch.nn.functional.gelu(gate, approximate="tanh") * up
-#     down = torch.matmul(activated, layer.mlp.down_proj.weight.T)
-#     self.activated[layer_idx,:,:] = activated
-#     self.down[layer_idx,:,:] = down
-#     self.up[layer_idx,:,:] = up
-
-#     # post-feedforward layernorm
-#     self.post_ff_layernorm_weight[layer_idx,:] = layer.post_feedforward_layernorm.weight
-#     down = down.float()
-#     rsqrt = torch.rsqrt(down.pow(2).mean(-1, keepdim=False) + self.rms_norm_eps)
-#     self.post_ff_layernorm_rsqrt[layer_idx,:] = rsqrt
-#     down = (down * rsqrt.unsqueeze(-1)) * (1.0 + layer.post_feedforward_layernorm.weight.float())
-#     down = down.to(torch.bfloat16)
-
-#     # add feedforward output back into residual stream
-#     resid = resid + down
-
-
-# def gemma3_vectors(
-#         token_indices: torch.Tensor,
-#         ask: Ask,
-# )
-
 def extract_weight_from_model(gemma: Gemma3ForCausalLM, name: str, tokens: torch.Tensor) -> torch.Tensor:
     pattern = re.compile(r'([a-z_]+)(\d*)')
     m = pattern.match(name)
@@ -353,7 +168,7 @@ def extract_weight_from_model(gemma: Gemma3ForCausalLM, name: str, tokens: torch
                 dummy = torch.zeros((), dtype=torch.bfloat16, device=tokens.device)
                 return gemma.model.rotary_emb_local(dummy, torch.arange(n_tokens, device=tokens.device).unsqueeze(0))[1][0]
             case "local_attn_mask":
-                result = torch.full((n_tokens, n_tokens), -torch.inf, dtype=torch.bfloat16, device=tokens.device)
+                result = torch.full((n_tokens, n_tokens), -torch.inf, dtype=torch.float32, device=tokens.device)
                 for i in range(n_tokens):
                     result[i, max(0, i+1 - SLIDING_WINDOW):i + 1] = 0
                 return result
@@ -415,53 +230,61 @@ def get_shape(shape_names: tuple[str, ...], n_tokens: int) -> tuple[int, ...]:
 
 @torch.no_grad()
 def naive_calc(document: str):
-    re_resid = re.compile(r'resid(\d+)')
-    re_attn = re.compile(r'attn_weights(\d+)')
+    from nnsight import LanguageModel
+    re_probe = re.compile(r'attn_weights(\d+)')
     tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-1b-pt")
     model = AutoModelForCausalLM.from_pretrained("google/gemma-3-1b-pt", device_map="auto", dtype="bfloat16")
+    nnsight = LanguageModel("google/gemma-3-1b-pt", device_map="auto", dtype="bfloat16")
+    setattr(nnsight.config, "_attn_implementation", "eager")
     assert isinstance(model, Gemma3ForCausalLM)
     tokens = tokenizer(document, return_tensors="pt").input_ids[0,:].to(model.device)
     model.config._attn_implementation = "eager"
-    output = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True, output_attentions=True)
+    # output = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True, output_attentions=True)
 
     graph = full_graph()
     values:dict[str,torch.Tensor] = {}
-    for node in graph:
-        if node.calc is None:
-            values[node.name] = extract_weight_from_model(model, node.name, tokens)
-        else:
-            inp = tuple(values[parent] for parent in node.parents)
-            values[node.name] = node.calc(inp)
-        assert values[node.name].shape == get_shape(node.shape, len(tokens)), f"Shape mismatch for {node.name}: expected {get_shape(node.shape, len(tokens))}, got {values[node.name].shape}"
-        assert values[node.name].dtype == node.dtype, f"Dtype mismatch for {node.name}: expected {node.dtype}, got {values[node.name].dtype}"
+    
+    with nnsight.trace(tokens.unsqueeze(0), output_attentions=True):
+        cos, sin = nnsight.model.rotary_emb_local.output.save()
+        for node in graph:
+            if node.calc is None:
+                values[node.name] = extract_weight_from_model(model, node.name, tokens)
+            else:
+                inp = tuple(values[parent] for parent in node.parents)
+                values[node.name] = node.calc(inp)
+            assert values[node.name].shape == get_shape(node.shape, len(tokens)), f"Shape mismatch for {node.name}: expected {get_shape(node.shape, len(tokens))}, got {values[node.name].shape}"
+            assert values[node.name].dtype == node.dtype, f"Dtype mismatch for {node.name}: expected {node.dtype}, got {values[node.name].dtype}"
 
-        m = re_resid.match(node.name)
-        if m:
-            layer_idx = int(m.group(1))
-            if layer_idx < N_LAYERS:
-                hidden_state = output.hidden_states[layer_idx][0]
-                resid_value = values[node.name]
-                # if not torch.allclose(hidden_state, resid_value, atol=1e-2, rtol=1e-2):
-                #     raise ValueError(f"Resid mismatch at layer {layer_idx}: model vs calculated")
-                assert hidden_state.shape == resid_value.shape
-                if (hidden_state != resid_value).any():
-                    position = torch.nonzero(hidden_state != resid_value, as_tuple=False)[0]
-                    print(position)
-                    raise ValueError(f"Resid mismatch at layer {layer_idx}:\nmodel   {hidden_state}\nvs calc {resid_value}, position {position}, values {hidden_state[*position]} vs {resid_value[*position]}")
+            m = re_probe.match(node.name)
+            if m:
+                layer_idx = int(m.group(1))
+                if layer_idx < N_LAYERS:
+                    # query_states = nnsight.model.layers[layer_idx].self_attn.q_norm.output.save()
+                    # key_states = nnsight.model.layers[layer_idx].self_attn.k_norm.output.save()
+                    # _, their_value = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+                    their_value = nnsight.model.layers[layer_idx].self_attn.output[1].save().unsqueeze(0)
+                    our_value = values[node.name].unsqueeze(0)
+                    # if not torch.allclose(hidden_state, resid_value, atol=1e-2, rtol=1e-2):
+                    #     raise ValueError(f"Resid mismatch at layer {layer_idx}: model vs calculated")
+                    assert their_value.shape == our_value.shape, f"Shape mismatch for k_norm at layer {layer_idx}: expected {our_value.shape}, got {their_value.shape}"
+                    if (their_value != our_value).any():
+                        position = torch.nonzero(their_value != our_value, as_tuple=False)[0]
+                        print(position)
+                        print(nnsight)
+                        raise ValueError(f"Resid mismatch at layer {layer_idx}:\nmodel   {their_value}\nvs calc {our_value}, position {position}, values {their_value[*position]} vs {our_value[*position]}\nLayer {layer_idx}")
 
-        m = re_attn.match(node.name)
-        if m:
-            layer_idx = int(m.group(1))
-            if layer_idx < N_LAYERS: 
-                output_attn = output.attentions[layer_idx][0].unsqueeze(0)
-                our_attn = values[f"attn_weights{layer_idx}"]
-                assert output_attn.shape == our_attn.shape, f"Shape mismatch for attention weights at layer {layer_idx}: expected {our_attn.shape}, got {output_attn.shape}"
-                if (output_attn != our_attn).any():
-                    position = torch.nonzero(output_attn != our_attn, as_tuple=False)[0]
-                    print(position)
-                    raise ValueError(f"Attention weights mismatch at layer {layer_idx}:\nmodel   {output_attn}\nvs calc {our_attn}, position {position}, values {output_attn[*position]} vs {our_attn[*position]}")
+            # m = re_attn.match(node.name)
+            # if m:
+            #     layer_idx = int(m.group(1))
+            #     if layer_idx < N_LAYERS: 
+            #         output_attn = output.attentions[layer_idx][0].unsqueeze(0)
+            #         our_attn = values[f"attn_weights{layer_idx}"]
+            #         assert output_attn.shape == our_attn.shape, f"Shape mismatch for attention weights at layer {layer_idx}: expected {our_attn.shape}, got {output_attn.shape}"
+            #         if (output_attn != our_attn).any():
+            #             position = torch.nonzero(output_attn != our_attn, as_tuple=False)[0]
+            #             print(position)
+            #             raise ValueError(f"Attention weights mismatch at layer {layer_idx}:\nmodel   {output_attn}\nvs calc {our_attn}, position {position}, values {output_attn[*position]} vs {our_attn[*position]}")
             
 if __name__ == "__main__":
     doc = "In a distant future, humanity has spread across the stars, colonizing countless planets and establishing a vast interstellar civilization. Amidst this backdrop of technological marvels and cosmic wonders, a young explorer named Aria embarks on a journey that will change her life forever. Aria, driven by an insatiable curiosity and a desire to uncover the mysteries of the universe, sets out aboard her sleek starship, the Celestial Voyager. Her mission: to chart unexplored regions of space and document the wonders she encounters along the way."
-    # doc = "Hello, world"
     naive_calc(doc)
