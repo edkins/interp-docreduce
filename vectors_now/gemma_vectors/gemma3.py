@@ -1,6 +1,6 @@
 from dataclasses import dataclass
 import re
-from typing import Callable, Literal
+from typing import Callable, Literal, Self
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, Gemma3ForCausalLM
 from transformers.models.gemma3.modeling_gemma3 import Gemma3DecoderLayer, apply_rotary_pos_emb
@@ -18,8 +18,6 @@ SLIDING_WINDOW=512
 ATTN_SCALING=0.0625
 INTERMEDIATE_SIZE=6912
 
-Status=Literal["full","partial","break"]
-
 @dataclass
 class Node:
     name: str
@@ -28,6 +26,39 @@ class Node:
     calc: Callable[[tuple[torch.Tensor, ...]], torch.Tensor] | None   # none for global inputs
     full_calc: bool = False
     dtype: torch.dtype = torch.bfloat16
+    require_full: bool = False
+    require_partial: bool = False
+    output_name: str | None = None
+
+    @property
+    def has_n_tokens_dim(self) -> bool:
+        return "n_tokens" in self.shape
+
+    def spinoff(self) -> "Node":
+        dims = tuple(i for i, s in enumerate(self.shape) if s == "n_tokens")
+        assert len(dims) > 0
+        return Node(
+            name=f"{self.name}.partial",
+            parents=(self.name, "required_token_indices"),
+            shape=tuple(s if s != "n_tokens" else "n_tokens_partial" for s in self.shape),
+            calc=lambda inp: spinoff(inp[0], inp[1], dims),
+            dtype=self.dtype,
+        )
+
+    def partial(self, partial_parents: list[str]) -> "Node":
+        assert not self.full_calc
+        return Node(
+            name=f"{self.name}.partial",
+            parents=tuple(f"{p}.partial" if p in partial_parents else p for p in self.parents),
+            shape=tuple(s if s != "n_tokens" else "n_tokens_partial" for s in self.shape),
+            calc=self.calc,
+            dtype=self.dtype,
+        )
+    
+def spinoff(tensor: torch.Tensor, token_indices: torch.Tensor, dims: tuple[int, ...]) -> torch.Tensor:
+    for dim in dims:
+        tensor = tensor.index_select(dim, token_indices)
+    return tensor
 
 def layernorm(inp: torch.Tensor, layernorm_weight: torch.Tensor):
     inpf = inp.float()
@@ -54,7 +85,7 @@ def full_graph() -> list[Node]:
         Node(name="w_embedding", parents=(), calc=None, shape=("vocab_size", "d_model")),
         Node(name="w_embed_scale", parents=(), calc=None, shape=()),
 
-        Node(name="tokens", parents=(), calc=None, shape=("n_tokens",), dtype=torch.int64),
+        Node(name="tokens", parents=(), calc=None, shape=("n_tokens",), dtype=torch.int64, full_calc=True),
         Node(
             name="resid0",
             parents=("tokens","w_embedding","w_embed_scale"),
@@ -145,7 +176,7 @@ def full_graph() -> list[Node]:
         ])
     return result
 
-def extract_weight_from_model(gemma: Gemma3ForCausalLM, name: str, tokens: torch.Tensor) -> torch.Tensor:
+def extract_weight_from_model(gemma: Gemma3ForCausalLM, name: str, tokens: torch.Tensor, required_token_indices: torch.Tensor|None) -> torch.Tensor:
     pattern = re.compile(r'([a-z_]+)(\d*)')
     m = pattern.match(name)
     if not m:
@@ -157,6 +188,9 @@ def extract_weight_from_model(gemma: Gemma3ForCausalLM, name: str, tokens: torch
         match group1:
             case "tokens":
                 return tokens
+            case "required_token_indices":
+                assert required_token_indices is not None
+                return required_token_indices
             case "w_embedding":
                 return gemma.model.embed_tokens.weight
             case "w_embed_scale":
@@ -216,10 +250,11 @@ def extract_weight_from_model(gemma: Gemma3ForCausalLM, name: str, tokens: torch
         case _:
             raise ValueError(f"Unknown layer parameter name: {name}")
 
-def get_shape(shape_names: tuple[str, ...], n_tokens: int) -> tuple[int, ...]:
+def get_shape(shape_names: tuple[str, ...], n_tokens: int, n_required_tokens: int) -> tuple[int, ...]:
     shape_map = {
         "vocab_size": VOCAB_SIZE,
         "n_tokens": n_tokens,
+        "n_tokens_partial": n_required_tokens,
         "d_model": D_MODEL,
         "d_head": D_HEAD,
         "n_kv": N_KV,
@@ -228,63 +263,260 @@ def get_shape(shape_names: tuple[str, ...], n_tokens: int) -> tuple[int, ...]:
     }
     return tuple(shape_map[name] for name in shape_names)
 
+def required_graph(require_full: bool, required_nodes: list[str]) -> list[Node]:
+    """
+    
+    This will take some explaining. We have a selection of nodes which we want to retrieve, and it's assumed (if require_full is False) that we only need those nodes sampled at certain token positions.
+
+    However, we can't calculate the entire graph partially. Some nodes in the attention mechanism (those with full_calc=True) exchange information between tokens, so they must be calculated fully (and by implication, their ancestors too).
+
+    We want to make sure however that if we calculate a node fully, and the node is a required output, that we still output the partial version of that node (i.e., sampled at the required token positions).
+
+    On a per-node basis there are four possibilities:
+
+    "none" - node is not calculated at all (e.g. it's downstream of all the things we need)
+    "full" - node is calculated fully, and any child nodes require the full version
+    "spinoff" - node is calculated fully, but we also output a partial version (and either output it directly and/or pass it to child nodes in "partial" mode)
+    "partial" - node is calculated partially. This can only be done if the node does not have full_calc=True, and in particular it requires that all information stays in per-token "swimlanes". This means the same calculator can be used but with inputs and outputs sampled at the required token positions.
+
+    As an added complication, some nodes don't have per-token information (basically, the weights). These are always calculated fully, if they're needed at all, because there's nothing to sample.
+
+    Which combinations make sense
+    -----------------------------
+
+    full_calc is the nodes with full_calc=True
+    weight    is the nodes without has_n_tokens_dim=False
+    swimlane  is assumed to be everything else
+
+    Node type | Calculation strategy | Valid?
+    ----------+----------------------+-------
+    any       | none                 | yes
+    swimlane  | partial              | yes (calculator is just given sampled inputs, and produces sampled outputs)
+    swimlane  | full                 | yes (calculator is given full inputs, produces full outputs)
+    swimlane  | spinoff              | yes
+    full_calc | partial              | no (full_calc nodes exchange information between tokens, so can't be calculated partially)
+    full_calc | full                 | yes
+    full_calc | spinoff              | yes (if you explicitly ask for this node, and require_full is False)
+    weight    | partial              | no (weights have no per-token dimension)
+    weight    | full                 | yes
+    weight    | spinoff              | no (weights have no per-token dimension)
+
+    How the calculation works
+    -------------------------
+
+    We traverse the graph in reverse order (from outputs to inputs). It's assumed that when we reach a node, we've correctly flagged whether it needs to be calculated fully and/or partially based on its children and `required_nodes`.
+
+    Once we've determined the calculation strategy for the current node, we then flag its parents as needing to be calculated fully or partially as appropriate.
+
+    Finally we build the output graph in reverse order, appending either:
+    - the original node (for "full" calculations)
+    - a partial version of the node (for "partial" calculations). This is basically the original node but with ".partial" appended to its name, and its size adjusted accordingly
+    - both the original node and a partial "spinoff" version of the node (for "spinoff" calculations). This one is calculated differently - we still do the full calculation, and then afterwards we sample out the required token positions to produce the partial output.
+    - (if the calculation strategy is "none" we do nothing)
+
+    Finally we reverse the output list to restore the original order.
+
+    Note that if require_full is True, nothing should end up using the "partial" or "spinoff" strategy, because everything should either be calculated fully or not at all.
+
+    """
+    graph = full_graph()
+
+    for node in required_nodes:
+        if node not in (n.name for n in graph):
+            raise ValueError(f"Required node {node} not in graph")
+
+    results:list[Node] = []
+
+    for node in reversed(graph):
+        if node.name in required_nodes:
+            if require_full or not node.has_n_tokens_dim:
+                node.require_full = True
+            else:
+                node.require_partial = True
+
+        if node.require_partial and node.full_calc:
+            node.require_full = True
+
+        assert not (node.require_partial and not node.has_n_tokens_dim)
+
+        if node.require_full and node.require_partial:
+            assert not require_full
+            calc_strategy = "spinoff"
+        elif node.require_full and not node.require_partial:
+            calc_strategy = "full"
+        elif node.require_partial:
+            assert not node.full_calc
+            assert not node.require_full
+            assert not require_full
+            calc_strategy = "partial"
+        else:
+            calc_strategy = "none"
+
+        parent_names = []
+        for parent_name in node.parents:
+            parent_node = next(n for n in graph if n.name == parent_name)
+            if calc_strategy in ("full", "spinoff"):
+                parent_node.require_full = True
+            elif calc_strategy == "partial":
+                if parent_node.has_n_tokens_dim:
+                    parent_node.require_partial = True
+                    parent_names.append(parent_name)
+                else:
+                    parent_node.require_full = True
+            else:
+                assert calc_strategy == "none"
+
+        if calc_strategy == "spinoff":
+            assert node.has_n_tokens_dim
+            results.append(node.spinoff())
+            if node.name in required_nodes:
+                results[-1].output_name = node.name
+            results.append(node)
+        elif calc_strategy == "partial":
+            assert node.has_n_tokens_dim
+            assert not node.full_calc
+            results.append(node.partial(parent_names))
+            if node.name in required_nodes:
+                results[-1].output_name = node.name
+        elif calc_strategy == "full":
+            results.append(node)
+            if node.name in required_nodes:
+                results[-1].output_name = node.name
+        else:
+            assert calc_strategy == "none"
+
+    if not require_full:
+        results.append(Node(
+            name="required_token_indices",
+            parents=(),
+            shape=("n_tokens_partial",),
+            calc=None,
+            dtype=torch.int64,
+        ))
+
+    results.reverse()
+    return results
+
+def print_graph(graph: list[Node]):
+    for node in graph:
+        print(f"Node: {node.name}")
+        print(f"  Parents: {node.parents}")
+        print(f"  Shape: {node.shape}")
+        if node.output_name:
+            print(f"  Output as: {node.output_name}")
+        print()
+
+@torch.no_grad()
+def calc(
+    model: Gemma3ForCausalLM,
+    tokens: torch.Tensor,
+    required_token_indices: torch.Tensor | None,
+    required_nodes: list[str],
+) -> dict[str, torch.Tensor]:
+    if required_token_indices is not None:
+        assert required_token_indices.dtype == torch.int64   # not bool, please
+
+    graph = required_graph(require_full=required_token_indices is None, required_nodes=required_nodes)
+    print_graph(graph)
+    values:dict[str,torch.Tensor] = {}
+    
+    for node in graph:
+        if node.calc is None:
+            values[node.name] = extract_weight_from_model(model, node.name, tokens, required_token_indices)
+        else:
+            inp = tuple(values[parent] for parent in node.parents)
+            values[node.name] = node.calc(inp)
+        expected_shape = get_shape(node.shape, len(tokens), len(required_token_indices) if required_token_indices is not None else 0)
+        assert values[node.name].shape == expected_shape, f"Shape mismatch for {node.name}: expected {expected_shape}, got {values[node.name].shape}"
+        assert values[node.name].dtype == node.dtype, f"Dtype mismatch for {node.name}: expected {node.dtype}, got {values[node.name].dtype}"
+
+    outputs:dict[str,torch.Tensor] = {}
+    for node in graph:
+        if node.output_name:
+            outputs[node.output_name] = values[node.name]
+    return outputs
+
 @torch.no_grad()
 def naive_calc(document: str):
-    from nnsight import LanguageModel
-    re_probe = re.compile(r'attn_weights(\d+)')
+    re_resid = re.compile(r'resid(\d+)')
     tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-1b-pt")
     model = AutoModelForCausalLM.from_pretrained("google/gemma-3-1b-pt", device_map="auto", dtype="bfloat16")
-    nnsight = LanguageModel("google/gemma-3-1b-pt", device_map="auto", dtype="bfloat16")
-    setattr(nnsight.config, "_attn_implementation", "eager")
     assert isinstance(model, Gemma3ForCausalLM)
     tokens = tokenizer(document, return_tensors="pt").input_ids[0,:].to(model.device)
     model.config._attn_implementation = "eager"
-    # output = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True, output_attentions=True)
+    output = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True, output_attentions=True)
 
     graph = full_graph()
     values:dict[str,torch.Tensor] = {}
     
-    with nnsight.trace(tokens.unsqueeze(0), output_attentions=True):
-        cos, sin = nnsight.model.rotary_emb_local.output.save()
-        for node in graph:
-            if node.calc is None:
-                values[node.name] = extract_weight_from_model(model, node.name, tokens)
-            else:
-                inp = tuple(values[parent] for parent in node.parents)
-                values[node.name] = node.calc(inp)
-            assert values[node.name].shape == get_shape(node.shape, len(tokens)), f"Shape mismatch for {node.name}: expected {get_shape(node.shape, len(tokens))}, got {values[node.name].shape}"
-            assert values[node.name].dtype == node.dtype, f"Dtype mismatch for {node.name}: expected {node.dtype}, got {values[node.name].dtype}"
+    for node in graph:
+        if node.calc is None:
+            values[node.name] = extract_weight_from_model(model, node.name, tokens, None)
+        else:
+            inp = tuple(values[parent] for parent in node.parents)
+            values[node.name] = node.calc(inp)
+        assert values[node.name].shape == get_shape(node.shape, len(tokens), len(tokens)), f"Shape mismatch for {node.name}: expected {get_shape(node.shape, len(tokens), len(tokens))}, got {values[node.name].shape}"
+        assert values[node.name].dtype == node.dtype, f"Dtype mismatch for {node.name}: expected {node.dtype}, got {values[node.name].dtype}"
 
-            m = re_probe.match(node.name)
-            if m:
-                layer_idx = int(m.group(1))
-                if layer_idx < N_LAYERS:
-                    # query_states = nnsight.model.layers[layer_idx].self_attn.q_norm.output.save()
-                    # key_states = nnsight.model.layers[layer_idx].self_attn.k_norm.output.save()
-                    # _, their_value = apply_rotary_pos_emb(query_states, key_states, cos, sin)
-                    their_value = nnsight.model.layers[layer_idx].self_attn.output[1].save().unsqueeze(0)
-                    our_value = values[node.name].unsqueeze(0)
-                    # if not torch.allclose(hidden_state, resid_value, atol=1e-2, rtol=1e-2):
-                    #     raise ValueError(f"Resid mismatch at layer {layer_idx}: model vs calculated")
-                    assert their_value.shape == our_value.shape, f"Shape mismatch for k_norm at layer {layer_idx}: expected {our_value.shape}, got {their_value.shape}"
-                    if (their_value != our_value).any():
-                        position = torch.nonzero(their_value != our_value, as_tuple=False)[0]
-                        print(position)
-                        print(nnsight)
-                        raise ValueError(f"Resid mismatch at layer {layer_idx}:\nmodel   {their_value}\nvs calc {our_value}, position {position}, values {their_value[*position]} vs {our_value[*position]}\nLayer {layer_idx}")
+        m = re_resid.match(node.name)
+        if m:
+            layer_idx = int(m.group(1))
+            if layer_idx < N_LAYERS:
+                print(f"checking layer {layer_idx}")
+                # query_states = nnsight.model.layers[layer_idx].self_attn.q_norm.output.save()
+                # key_states = nnsight.model.layers[layer_idx].self_attn.k_norm.output.save()
+                # _, their_value = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+                their_value = output.hidden_states[layer_idx]
+                our_value = values[node.name].unsqueeze(0)
+                # if not torch.allclose(hidden_state, resid_value, atol=1e-2, rtol=1e-2):
+                #     raise ValueError(f"Resid mismatch at layer {layer_idx}: model vs calculated")
+                assert their_value.shape == our_value.shape, f"Shape mismatch for k_norm at layer {layer_idx}: expected {our_value.shape}, got {their_value.shape}"
+                if (their_value != our_value).any():
+                    position = torch.nonzero(their_value != our_value, as_tuple=False)[0]
+                    print(position)
+                    raise ValueError(f"Resid mismatch at layer {layer_idx}:\nmodel   {their_value}\nvs calc {our_value}, position {position}, values {their_value[*position]} vs {our_value[*position]}\nLayer {layer_idx}")
 
-            # m = re_attn.match(node.name)
-            # if m:
-            #     layer_idx = int(m.group(1))
-            #     if layer_idx < N_LAYERS: 
-            #         output_attn = output.attentions[layer_idx][0].unsqueeze(0)
-            #         our_attn = values[f"attn_weights{layer_idx}"]
-            #         assert output_attn.shape == our_attn.shape, f"Shape mismatch for attention weights at layer {layer_idx}: expected {our_attn.shape}, got {output_attn.shape}"
-            #         if (output_attn != our_attn).any():
-            #             position = torch.nonzero(output_attn != our_attn, as_tuple=False)[0]
-            #             print(position)
-            #             raise ValueError(f"Attention weights mismatch at layer {layer_idx}:\nmodel   {output_attn}\nvs calc {our_attn}, position {position}, values {output_attn[*position]} vs {our_attn[*position]}")
-            
-if __name__ == "__main__":
+        # m = re_attn.match(node.name)
+        # if m:
+        #     layer_idx = int(m.group(1))
+        #     if layer_idx < N_LAYERS: 
+        #         output_attn = output.attentions[layer_idx][0].unsqueeze(0)
+        #         our_attn = values[f"attn_weights{layer_idx}"]
+        #         assert output_attn.shape == our_attn.shape, f"Shape mismatch for attention weights at layer {layer_idx}: expected {our_attn.shape}, got {output_attn.shape}"
+        #         if (output_attn != our_attn).any():
+        #             position = torch.nonzero(output_attn != our_attn, as_tuple=False)[0]
+        #             print(position)
+        #             raise ValueError(f"Attention weights mismatch at layer {layer_idx}:\nmodel   {output_attn}\nvs calc {our_attn}, position {position}, values {output_attn[*position]} vs {our_attn[*position]}")
+
+@torch.no_grad()
+def main():            
     doc = "In a distant future, humanity has spread across the stars, colonizing countless planets and establishing a vast interstellar civilization. Amidst this backdrop of technological marvels and cosmic wonders, a young explorer named Aria embarks on a journey that will change her life forever. Aria, driven by an insatiable curiosity and a desire to uncover the mysteries of the universe, sets out aboard her sleek starship, the Celestial Voyager. Her mission: to chart unexplored regions of space and document the wonders she encounters along the way."
-    naive_calc(doc)
+
+    tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-1b-pt")
+    model = AutoModelForCausalLM.from_pretrained("google/gemma-3-1b-pt", device_map="auto", dtype="bfloat16")
+    assert isinstance(model, Gemma3ForCausalLM)
+    tokens = tokenizer(doc, return_tensors="pt").input_ids[0,:].to(model.device)
+
+    required_indices = torch.tensor([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100], dtype=torch.int64, device=model.device)
+    results = calc(
+        model=model,
+        tokens=tokens,
+        required_token_indices=required_indices,
+        required_nodes=["resid1"],
+    )
+
+    their_results = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True)
+    their_resid1 = their_results.hidden_states[1][0, required_indices, :]
+    our_resid1 = results["resid1"]
+    assert their_resid1.shape == our_resid1.shape, f"Shape mismatch for resid1: expected {our_resid1.shape}, got {their_resid1.shape}"
+    if (their_resid1 != our_resid1).any():
+        position = torch.nonzero(their_resid1 != our_resid1, as_tuple=False)[0]
+        print(position)
+        raise ValueError(f"Resid1 mismatch:\nmodel   {their_resid1}\nvs calc {our_resid1}, position {position}, values {their_resid1[*position]} vs {our_resid1[*position]}")
+
+    # naive_calc(doc)
+
+    # print_graph(required_graph(require_full=False, required_nodes=["gate0"]))
+
+if __name__ == "__main__":
+    main()
