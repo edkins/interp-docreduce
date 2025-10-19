@@ -263,7 +263,7 @@ def get_shape(shape_names: tuple[str, ...], n_tokens: int, n_required_tokens: in
     }
     return tuple(shape_map[name] for name in shape_names)
 
-def required_graph(require_full: bool, required_nodes: list[str]) -> list[Node]:
+def required_graph(require_full: bool, required_nodes: list[str], require_exact: bool) -> list[Node]:
     """
     
     This will take some explaining. We have a selection of nodes which we want to retrieve, and it's assumed (if require_full is False) that we only need those nodes sampled at certain token positions.
@@ -278,6 +278,8 @@ def required_graph(require_full: bool, required_nodes: list[str]) -> list[Node]:
     "full" - node is calculated fully, and any child nodes require the full version
     "spinoff" - node is calculated fully, but we also output a partial version (and either output it directly and/or pass it to child nodes in "partial" mode)
     "partial" - node is calculated partially. This can only be done if the node does not have full_calc=True, and in particular it requires that all information stays in per-token "swimlanes". This means the same calculator can be used but with inputs and outputs sampled at the required token positions.
+    
+    "partial" mode is disabled if require_exact is True. This is because it will cause different kernels to be executed (the matrices are different sizes) which can lead to small numerical differences. Thus, if `require_exact` is True, you will get a trunk of fully computed nodes, and any required nodes will be spinoffs from that.
 
     As an added complication, some nodes don't have per-token information (basically, the weights). These are always calculated fully, if they're needed at all, because there's nothing to sample.
 
@@ -339,7 +341,7 @@ def required_graph(require_full: bool, required_nodes: list[str]) -> list[Node]:
 
         assert not (node.require_partial and not node.has_n_tokens_dim)
 
-        if node.require_full and node.require_partial:
+        if (node.require_full or require_exact) and node.require_partial:
             assert not require_full
             calc_strategy = "spinoff"
         elif node.require_full and not node.require_partial:
@@ -348,6 +350,7 @@ def required_graph(require_full: bool, required_nodes: list[str]) -> list[Node]:
             assert not node.full_calc
             assert not node.require_full
             assert not require_full
+            assert not require_exact
             calc_strategy = "partial"
         else:
             calc_strategy = "none"
@@ -375,6 +378,7 @@ def required_graph(require_full: bool, required_nodes: list[str]) -> list[Node]:
         elif calc_strategy == "partial":
             assert node.has_n_tokens_dim
             assert not node.full_calc
+            assert not require_exact
             results.append(node.partial(parent_names))
             if node.name in required_nodes:
                 results[-1].output_name = node.name
@@ -416,8 +420,8 @@ def calc(
     if required_token_indices is not None:
         assert required_token_indices.dtype == torch.int64   # not bool, please
 
-    graph = required_graph(require_full=required_token_indices is None, required_nodes=required_nodes)
-    print_graph(graph)
+    graph = required_graph(require_full=required_token_indices is None, required_nodes=required_nodes, require_exact=True)
+    # print_graph(graph)
     values:dict[str,torch.Tensor] = {}
     
     for node in graph:
@@ -471,6 +475,9 @@ def naive_calc(document: str):
                 # if not torch.allclose(hidden_state, resid_value, atol=1e-2, rtol=1e-2):
                 #     raise ValueError(f"Resid mismatch at layer {layer_idx}: model vs calculated")
                 assert their_value.shape == our_value.shape, f"Shape mismatch for k_norm at layer {layer_idx}: expected {our_value.shape}, got {their_value.shape}"
+                if layer_idx == 1:
+                    print(their_value)
+                    print(our_value)
                 if (their_value != our_value).any():
                     position = torch.nonzero(their_value != our_value, as_tuple=False)[0]
                     print(position)
@@ -492,29 +499,34 @@ def naive_calc(document: str):
 def main():            
     doc = "In a distant future, humanity has spread across the stars, colonizing countless planets and establishing a vast interstellar civilization. Amidst this backdrop of technological marvels and cosmic wonders, a young explorer named Aria embarks on a journey that will change her life forever. Aria, driven by an insatiable curiosity and a desire to uncover the mysteries of the universe, sets out aboard her sleek starship, the Celestial Voyager. Her mission: to chart unexplored regions of space and document the wonders she encounters along the way."
 
+    # naive_calc(doc)
+
     tokenizer = AutoTokenizer.from_pretrained("google/gemma-3-1b-pt")
     model = AutoModelForCausalLM.from_pretrained("google/gemma-3-1b-pt", device_map="auto", dtype="bfloat16")
+    setattr(model.config, '_attn_implementation', 'eager')
     assert isinstance(model, Gemma3ForCausalLM)
     tokens = tokenizer(doc, return_tensors="pt").input_ids[0,:].to(model.device)
 
     required_indices = torch.tensor([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100], dtype=torch.int64, device=model.device)
+    # required_indices = torch.arange(len(tokens), dtype=torch.int64, device=model.device)
+    layer = 5
     results = calc(
         model=model,
         tokens=tokens,
         required_token_indices=required_indices,
-        required_nodes=["resid1"],
+        required_nodes=[f"resid{layer}"],
     )
-
     their_results = model(input_ids=tokens.unsqueeze(0), output_hidden_states=True)
-    their_resid1 = their_results.hidden_states[1][0, required_indices, :]
-    our_resid1 = results["resid1"]
-    assert their_resid1.shape == our_resid1.shape, f"Shape mismatch for resid1: expected {our_resid1.shape}, got {their_resid1.shape}"
-    if (their_resid1 != our_resid1).any():
-        position = torch.nonzero(their_resid1 != our_resid1, as_tuple=False)[0]
-        print(position)
-        raise ValueError(f"Resid1 mismatch:\nmodel   {their_resid1}\nvs calc {our_resid1}, position {position}, values {their_resid1[*position]} vs {our_resid1[*position]}")
 
-    # naive_calc(doc)
+    their_resid = their_results.hidden_states[layer][0, required_indices, :]
+    our_resid = results[f"resid{layer}"]
+    assert their_resid.shape == our_resid.shape, f"Shape mismatch for resid: expected {our_resid.shape}, got {their_resid.shape}"
+    if (their_resid != our_resid).any():
+        position = torch.nonzero(their_resid != our_resid, as_tuple=False)[0]
+        print(position)
+        raise ValueError(f"Resid mismatch:\nmodel   {their_resid}\nvs calc {our_resid}, position {position}, values {their_resid[*position]} vs {our_resid[*position]}")
+    else:
+        print(f"Resid {layer} match!")
 
     # print_graph(required_graph(require_full=False, required_nodes=["gate0"]))
 
